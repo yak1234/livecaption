@@ -1,0 +1,71 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.dmypy.json
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+env/
+
+# Swift / Xcode
+app/.build/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+
+# Bundled/compiled app bundle (build from source instead)
+LiveCaption.app/
+*.app/
+
+# Model weights and runtime artifacts under models/ and experiments/
+models/*/
+!models/.gitkeep
+experiments/*/
+!experiments/.gitkeep
+!experiments/mlx/
+!experiments/mlx/pyproject.toml
+experiments/mlx/.venv/
+experiments/mlx/nemotron-mlx-8bit/
+
+# Design artifacts
+*.zip
+
+# IDE / tools
+.repowise/
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+Thumbs.db

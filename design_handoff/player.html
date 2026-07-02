@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Polyglot — Bilingual Video Player</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300;400;500;600;700&family=Geist+Mono:wght@400;500;600&family=Noto+Naskh+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet" />
+<style>
+  :root{
+    --bg: #0B0B0D;
+    --bg-1: #101013;
+    --bg-2: #15151A;
+    --bg-3: #1B1B22;
+    --line: rgba(255,255,255,0.06);
+    --line-2: rgba(255,255,255,0.10);
+    --line-3: rgba(255,255,255,0.16);
+    --ink: #E8E6E3;
+    --ink-2: #B5B4B8;
+    --ink-3: #8B8A8E;
+    --ink-4: #56555A;
+    --ink-5: #3A393E;
+    --accent: oklch(0.74 0.06 240);
+    --accent-soft: color-mix(in oklch, var(--accent) 18%, transparent);
+    --accent-2: oklch(0.74 0.06 240);
+    --warn: oklch(0.78 0.12 65);
+    --good: oklch(0.78 0.11 155);
+    --live: oklch(0.66 0.18 25);
+    --shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 24px 60px -20px rgba(0,0,0,.6);
+    --radius: 10px;
+    --mono: 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: 'Geist', ui-sans-serif, -apple-system, BlinkMacSystemFont, sans-serif;
+    --arabic: 'Noto Naskh Arabic', 'Geist', serif;
+  }
+  *{box-sizing:border-box}
+  html,body,#root{height:100%;margin:0}
+  body{
+    background:var(--bg);
+    color:var(--ink);
+    font-family:var(--sans);
+    font-feature-settings:"ss01","cv11","calt";
+    -webkit-font-smoothing:antialiased;
+    overflow:auto;
+  }
+  ::selection{background:var(--accent-soft);color:var(--ink)}
+  button{font-family:inherit}
+  /* very thin scrollbars */
+  *::-webkit-scrollbar{width:10px;height:10px}
+  *::-webkit-scrollbar-thumb{background:rgba(255,255,255,.07);border-radius:8px;border:2px solid transparent;background-clip:content-box}
+  *::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.14);background-clip:content-box;border:2px solid transparent}
+  *::-webkit-scrollbar-track{background:transparent}
+
+  /* loading splash */
+  .splash{
+    position:fixed;inset:0;display:flex;align-items:center;justify-content:center;
+    background:var(--bg);color:var(--ink-3);font-family:var(--mono);font-size:12px;
+    letter-spacing:.04em;
+  }
+  .splash .dot{width:6px;height:6px;border-radius:50%;background:var(--accent);margin-right:10px;
+    animation:pulse 1.4s ease-in-out infinite}
+  @keyframes pulse{0%,100%{opacity:.3}50%{opacity:1}}
+</style>
+</head>
+<body>
+<div id="root"><div class="splash"><span class="dot"></span>polyglot · booting runtime</div></div>
+
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+
+<script type="text/babel" src="tweaks-panel.jsx"></script>
+<script type="text/babel" src="data.jsx"></script>
+<script type="text/babel" src="atoms.jsx"></script>
+<script type="text/babel" src="subtitles.jsx"></script>
+<script type="text/babel" src="library.jsx"></script>
+<script type="text/babel" src="player-screen.jsx"></script>
+<script type="text/babel" src="live-screen.jsx"></script>
+<script type="text/babel" src="decks-screen.jsx"></script>
+<script type="text/babel" src="review-screen.jsx"></script>
+<script type="text/babel" src="settings-screen.jsx"></script>
+<script type="text/babel" src="app.jsx"></script>
+</body>
+</html>
