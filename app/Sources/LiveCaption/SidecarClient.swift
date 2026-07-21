@@ -9,6 +9,10 @@ struct CaptionMessage: Decodable {
     let pending: String?
     let text: String?
     let lang: String?
+    let protocolVersion: Int?
+    let contractVersion: Int?
+    let backend: String?
+    let capabilities: ASRCapabilities?
 }
 
 /// One message from the translation sidecar. `seq` identifies a sentence slot:

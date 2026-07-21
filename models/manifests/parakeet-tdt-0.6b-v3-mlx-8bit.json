@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "assetID": "parakeet-tdt-0.6b-v3-mlx-8bit",
+  "upstream": {
+    "repository": "animaslabs/parakeet-tdt-0.6b-v3-mlx-8bit",
+    "revision": "18498133db8b4c8753bf98b3c5b6639b2a791be3"
+  },
+  "localPath": "experiments/mlx/parakeet-tdt-0.6b-v3-mlx-8bit",
+  "runtime": {"environment": "mlx", "architecture": "arm64", "minimumMacOS": "14.0"},
+  "license": {"identifier": "CC-BY-4.0", "url": "https://creativecommons.org/licenses/by/4.0/legalcode"},
+  "attribution": "Parakeet TDT 0.6B v3 © NVIDIA Corporation, licensed CC BY 4.0. MLX 8-bit quantization by animaslabs using its published mlx-models conversion scripts.",
+  "notices": ["notices/PARAKEET-CC-BY-4.0-NOTICE.txt"],
+  "conversion": {
+    "sourceRepository": "nvidia/parakeet-tdt-0.6b-v3",
+    "sourceRevision": "7c35754d166cca382ad1e53e68b01e7c575f3a1d",
+    "method": "https://github.com/animaslabs/mlx-models",
+    "quantization": {"bits": 8, "groupSize": 64}
+  },
+  "files": [
+    {"path": "README.md", "bytes": 1733, "sha256": "fb9c9e52009ca36a000c89280b15f0f20dc4b94258a3a6415137fb02227aecf8"},
+    {"path": "config.json", "bytes": 318494, "sha256": "4768f18c42b6609471aff2ae317831ab2d0861cb746b690f0207a3686251608b"},
+    {"path": "model.safetensors", "bytes": 908392684, "sha256": "3b11b8e228a2c865721f17ce7d7800cc5232872a53c3ed8f5140c1e3bd1b3ab2"},
+    {"path": "model_config.yaml", "bytes": 161386, "sha256": "eadae985ef97451402be2faef3b240c2cae7d9cc0362c5bd00e64dfc4265ed09"},
+    {"path": "tokenizer.model", "bytes": 360916, "sha256": "eacec2b0a77f336d4a2ca4a25a7047575d3c2b74de47e997f4c205126ed3135e"},
+    {"path": "tokenizer.vocab", "bytes": 101024, "sha256": "41130ff456706304a1adec782ccc9e003c4d417e8e324353d281be958cac4e17"},
+    {"path": "vocab.txt", "bytes": 46772, "sha256": "3cde1409fd78783a79b29ed4d32da57c746993856f7c8263bcb905d2e5839db7"}
+  ]
+}

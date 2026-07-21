@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "multi-asr",
+  "backends": ["nemotron-mlx", "parakeet-mlx"],
+  "runtimes": ["mlx"],
+  "modelAssets": ["nemotron-mlx-8bit", "parakeet-tdt-0.6b-v3-mlx-8bit"]
+}

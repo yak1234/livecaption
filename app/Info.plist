@@ -20,7 +20,9 @@
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>LiveCaption captures system audio (not the microphone) to show live captions.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>LiveCaption transcribes system audio to show live captions.</string>
+    <string>LiveCaption transcribes audio to show live captions.</string>
 </dict>
 </plist>

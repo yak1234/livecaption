@@ -1,0 +1,14 @@
+Parakeet TDT 0.6B v3
+
+Original model © NVIDIA Corporation. Licensed under Creative Commons
+Attribution 4.0 International (CC BY 4.0). You may share and adapt the work
+provided appropriate credit is given, a link to the license is supplied, and
+changes are indicated. The complete license terms are available at:
+https://creativecommons.org/licenses/by/4.0/legalcode
+
+This package uses the 8-bit MLX quantization published by animaslabs. The
+conversion and quantization scripts are documented at:
+https://github.com/animaslabs/mlx-models
+
+Upstream model:
+https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3

@@ -1,0 +1,1 @@
+"""LiveCaption automated tests."""

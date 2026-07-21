@@ -6,6 +6,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow!
     private let backendPopup = NSPopUpButton()
     private let languagePopup = NSPopUpButton()
+    private let languageMessage = NSTextField(wrappingLabelWithString: "")
     private let stylePopup = NSPopUpButton()
     private let fontSlider = NSSlider()
     private let fontValue = NSTextField(labelWithString: "")
@@ -19,20 +20,19 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     var onBilingual: ((Bool) -> Void)?
     var onTargetLanguage: ((String) -> Void)?
 
-    init(backendLabels: [String], currentBackend: String,
-         languageLabels: [String], currentLanguage: String,
+    init(backendOptions: [ASRBackendOption], currentBackendID: String,
+         languageState: ASRLanguageState,
          styleLabels: [String], currentStyle: String,
          currentFont: CGFloat,
-         bilingual: Bool, targetLabels: [String], currentTarget: String) {
+         bilingual: Bool, translationAvailable: Bool,
+         targetLabels: [String], currentTarget: String) {
         super.init()
 
-        backendPopup.addItems(withTitles: backendLabels)
-        backendPopup.selectItem(withTitle: currentBackend)
+        configureBackends(backendOptions, selectedID: currentBackendID)
         backendPopup.target = self
         backendPopup.action = #selector(backendChanged)
 
-        languagePopup.addItems(withTitles: languageLabels)
-        languagePopup.selectItem(withTitle: currentLanguage)
+        configureLanguages(languageState)
         languagePopup.target = self
         languagePopup.action = #selector(languageChanged)
 
@@ -51,16 +51,21 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         bilingualCheck.state = bilingual ? .on : .off
         bilingualCheck.target = self
         bilingualCheck.action = #selector(bilingualChanged)
+        bilingualCheck.isEnabled = translationAvailable
+        if !translationAvailable {
+            bilingualCheck.toolTip = "Translation runtime is not included in this build"
+        }
 
         targetPopup.addItems(withTitles: targetLabels)
         targetPopup.selectItem(withTitle: currentTarget)
         targetPopup.target = self
         targetPopup.action = #selector(targetChanged)
-        targetPopup.isEnabled = bilingual
+        targetPopup.isEnabled = bilingual && translationAvailable
 
         let grid = NSGridView(views: [
             [label("Engine"), backendPopup],
             [label("Language"), languagePopup],
+            [label(""), languageMessage],
             [label("Caption style"), stylePopup],
             [label("Caption size"), fontRow()],
             [label("Bilingual"), bilingualCheck],
@@ -96,6 +101,48 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func updateBackends(_ options: [ASRBackendOption], selectedID: String) {
+        configureBackends(options, selectedID: selectedID)
+    }
+
+    func updateLanguages(_ state: ASRLanguageState) {
+        configureLanguages(state)
+    }
+
+    private func configureBackends(_ options: [ASRBackendOption], selectedID: String) {
+        backendPopup.removeAllItems()
+        for option in options {
+            let title = option.available ? option.label : "\(option.label) — unavailable"
+            backendPopup.addItem(withTitle: title)
+            guard let item = backendPopup.lastItem else { continue }
+            item.representedObject = option.id
+            item.isEnabled = option.available || option.id == selectedID
+            item.toolTip = option.unavailableReason
+        }
+        if let index = backendPopup.itemArray.firstIndex(where: {
+            ($0.representedObject as? String) == selectedID
+        }) {
+            backendPopup.selectItem(at: index)
+        }
+    }
+
+    private func configureLanguages(_ state: ASRLanguageState) {
+        languagePopup.removeAllItems()
+        for language in state.options {
+            languagePopup.addItem(withTitle: language.label)
+            languagePopup.lastItem?.representedObject = language.code
+        }
+        if let index = languagePopup.itemArray.firstIndex(where: {
+            ($0.representedObject as? String) == state.selectedCode
+        }) {
+            languagePopup.selectItem(at: index)
+        }
+        languagePopup.isEnabled = state.selectionEnabled
+        languageMessage.stringValue = state.message ?? ""
+        languageMessage.textColor = .secondaryLabelColor
+        languageMessage.maximumNumberOfLines = 2
+    }
+
     private func label(_ s: String) -> NSTextField {
         NSTextField(labelWithString: s)
     }
@@ -110,11 +157,11 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func backendChanged() {
-        if let t = backendPopup.titleOfSelectedItem { onBackend?(t) }
+        if let id = backendPopup.selectedItem?.representedObject as? String { onBackend?(id) }
     }
 
     @objc private func languageChanged() {
-        if let t = languagePopup.titleOfSelectedItem { onLanguage?(t) }
+        if let code = languagePopup.selectedItem?.representedObject as? String { onLanguage?(code) }
     }
 
     @objc private func styleChanged() {

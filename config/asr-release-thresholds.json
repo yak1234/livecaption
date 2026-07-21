@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "referenceBackends": {
+    "nemotron-mlx": {
+      "maximumLoadSeconds": 30.0,
+      "maximumWarmupSeconds": 10.0,
+      "maximumMeanRealTimeFactor": 0.5,
+      "maximumPeakRSSBytes": 2000000000,
+      "requireOrderedTimestamps": true,
+      "requireRepeatTimestampStability": true
+    },
+    "parakeet-mlx": {
+      "maximumLoadSeconds": 45.0,
+      "maximumWarmupSeconds": 15.0,
+      "maximumMeanRealTimeFactor": 0.5,
+      "maximumPeakRSSBytes": 4500000000,
+      "requireOrderedTimestamps": true,
+      "requireRepeatTimestampStability": true
+    }
+  },
+  "parakeet8BitCandidate": {
+    "maximumAbsoluteWERRegression": 0.03,
+    "maximumRelativeRTF": 1.2,
+    "maximumTimestampShiftSeconds": 0.08,
+    "maximumPeakRSSBytes": 2000000000,
+    "requiredLanguages": ["en", "fr", "es", "de", "ru"]
+  }
+}

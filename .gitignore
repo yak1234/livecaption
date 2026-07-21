@@ -49,15 +49,25 @@ LiveCaption.app/
 # Model weights and runtime artifacts under models/ and experiments/
 models/*/
 !models/.gitkeep
+!models/manifests/
+!models/manifests/*.json
+!models/profiles/
+!models/profiles/*.json
 experiments/*/
 !experiments/.gitkeep
 !experiments/mlx/
 !experiments/mlx/pyproject.toml
+!experiments/mlx/uv.lock
 experiments/mlx/.venv/
 experiments/mlx/nemotron-mlx-8bit/
+experiments/mlx/parakeet-tdt-0.6b-v3-mlx/
+experiments/mlx/parakeet-tdt-0.6b-v3-mlx-8bit/
 
 # Design artifacts
 *.zip
+
+# Local evaluation media downloaded or supplied by the user
+test_audio/
 
 # IDE / tools
 .repowise/

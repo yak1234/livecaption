@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-07-21T04:50:00Z",
+  "hardware": {"machine": "arm64", "processor": "Apple M3 Max", "macOS": "26.5.1"},
+  "fixture": {
+    "source": "macOS system voices generated locally with say",
+    "sampleRate": 16000,
+    "languages": ["en", "fr", "es", "de", "ru"],
+    "note": "Deterministic integration benchmark, not a substitute for a human-speech accuracy corpus."
+  },
+  "models": {
+    "nemotron-mlx": {
+      "repository": "mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit",
+      "revision": "7279359e4481b5e9e185a318bd618e429c6d86cd",
+      "loadSeconds": 0.7585,
+      "warmupSeconds": 0.1697,
+      "peakRSSBytes": 879329280,
+      "meanRealTimeFactor": 0.046,
+      "meanWordErrorRate": 0.0571,
+      "configuredInterimEverySeconds": 0.25,
+      "captionRevisionEdits": 4,
+      "timestampsOrdered": true,
+      "repeatTimestampsStable": true
+    },
+    "parakeet-reference": {
+      "repository": "mlx-community/parakeet-tdt-0.6b-v3",
+      "revision": "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15",
+      "loadSeconds": 1.078,
+      "warmupSeconds": 0.5133,
+      "peakRSSBytes": 2635218944,
+      "meanRealTimeFactor": 0.0189,
+      "meanWordErrorRate": 0.0,
+      "configuredInterimEverySeconds": 0.75,
+      "captionRevisionEdits": 4,
+      "timestampsOrdered": true,
+      "repeatTimestampsStable": true
+    },
+    "parakeet-8bit-candidate": {
+      "repository": "animaslabs/parakeet-tdt-0.6b-v3-mlx-8bit",
+      "revision": "18498133db8b4c8753bf98b3c5b6639b2a791be3",
+      "loadSeconds": 0.8717,
+      "warmupSeconds": 0.2059,
+      "peakRSSBytes": 1036189696,
+      "meanRealTimeFactor": 0.0115,
+      "meanWordErrorRate": 0.0,
+      "configuredInterimEverySeconds": 0.75,
+      "captionRevisionEdits": 4,
+      "timestampsOrdered": true,
+      "repeatTimestampsStable": true,
+      "maximumTimestampShiftFromReferenceSeconds": 0.08
+    }
+  },
+  "perLanguage": {
+    "parakeet-reference": {
+      "en": {"rtf": 0.0438, "wer": 0.0}, "fr": {"rtf": 0.0127, "wer": 0.0},
+      "es": {"rtf": 0.0126, "wer": 0.0}, "de": {"rtf": 0.0125, "wer": 0.0},
+      "ru": {"rtf": 0.0131, "wer": 0.0}
+    },
+    "parakeet-8bit-candidate": {
+      "en": {"rtf": 0.0162, "wer": 0.0}, "fr": {"rtf": 0.0114, "wer": 0.0},
+      "es": {"rtf": 0.0086, "wer": 0.0}, "de": {"rtf": 0.0105, "wer": 0.0},
+      "ru": {"rtf": 0.011, "wer": 0.0}
+    }
+  },
+  "thresholds": "config/asr-release-thresholds.json",
+  "decision": "ship-parakeet-8bit-in-multi-asr"
+}

@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "assetID": "nemotron-mlx-8bit",
+  "upstream": {
+    "repository": "mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit",
+    "revision": "7279359e4481b5e9e185a318bd618e429c6d86cd"
+  },
+  "localPath": "experiments/mlx/nemotron-mlx-8bit",
+  "runtime": {"environment": "mlx", "architecture": "arm64", "minimumMacOS": "14.0"},
+  "license": {
+    "identifier": "NVIDIA-Open-Model-License",
+    "url": "https://www.nvidia.com/en-us/agreements/enterprise-software/nvidia-open-model-license/"
+  },
+  "attribution": "Original model © NVIDIA Corporation. MLX 8-bit conversion by ARahim3 via mlx-audio.",
+  "notices": ["notices/NEMOTRON-NOTICE.txt"],
+  "files": [
+    {"path": "README.md", "bytes": 3093, "sha256": "e18ee191195ea5087a2e9d789a0b6da50df56c55144ca36418b0dd608e13f93a"},
+    {"path": "config.json", "bytes": 159605, "sha256": "f30c7bc469fc01fd5483172b4d7c75075030ddb60f347589c44e216b0a5ea9b6"},
+    {"path": "model.safetensors", "bytes": 755598923, "sha256": "a64a4da048e7d28dde4cd4ff61ce59308a63314bb5563e73e06c24aae50ea941"},
+    {"path": "tokenizer.model", "bytes": 406554, "sha256": "ce3895e40806f02a26c3a225161b96ef682d6c0054bae32a245dec4258d7d291"},
+    {"path": "vocab.txt", "bytes": 78294, "sha256": "d74b60edd1cad792cfce25dcb7e1048d78d717cf4f29acaae2854262d5189f4f"}
+  ]
+}

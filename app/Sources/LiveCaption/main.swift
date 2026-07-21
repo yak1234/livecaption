@@ -2,37 +2,68 @@ import AppKit
 import CoreGraphics
 import ServiceManagement
 
-/// The project directory (sidecar.py, pyproject.toml, .venv, models/) lives
-/// next to the .app bundle. Derived, not hardcoded.
+/// Locate the LiveCaption runtime directory.
+///
+/// Development layout:
+///   repo-root/sidecar.py, repo-root/experiments/mlx/.venv, ...
+///
+/// DMG/app layout:
+///   LiveCaption.app/Contents/Resources/livecaption/sidecar.py, ...
 func resolveProjectDir() -> String {
-    Bundle.main.bundleURL.deletingLastPathComponent().path
+    if let resources = Bundle.main.resourceURL {
+        let bundled = resources.appendingPathComponent("livecaption").path
+        if FileManager.default.fileExists(atPath: bundled) {
+            return bundled
+        }
+    }
+    return Bundle.main.bundleURL.deletingLastPathComponent().path
 }
 
-// ASR backends: (menu label, sidecar --backend id, venv python relative to project).
-// Each backend has its own venv since their deps conflict (torch vs mlx).
-let backends: [(label: String, id: String, venv: String)] = [
-    ("Nemotron (fast, punctuation)", "nemotron-mlx", "experiments/mlx/.venv/bin/python"),
-    ("Qwen (52 languages)", "qwen", ".venv/bin/python"),
-]
+/// Prefer the embedded Python runtime inside the app bundle when present;
+/// otherwise fall back to the development virtualenv path.
+func resolvePythonExecutable(projectDir: String, fallback: String) -> String {
+    let bundled = "\(projectDir)/python/bin/python3.12"
+    if FileManager.default.isExecutableFile(atPath: bundled) {
+        return bundled
+    }
+    return "\(projectDir)/\(fallback)"
+}
 
-// (label, Qwen code [nil=auto], Nemotron prompt key). Codes differ per backend.
-let languages: [(label: String, qwen: String?, nemotron: String)] = [
-    ("Auto-detect", nil, "auto"),
-    ("English", "English", "en-US"),
-    ("French", "French", "fr-FR"),
-    ("Spanish", "Spanish", "es-ES"),
-    ("German", "German", "de-DE"),
-    ("Italian", "Italian", "it-IT"),
-    ("Portuguese", "Portuguese", "pt-BR"),
-    ("Dutch", "Dutch", "nl-NL"),
-    ("Russian", "Russian", "ru-RU"),
-    ("Arabic", "Arabic", "ar-AR"),
-    ("Chinese", "Chinese", "zh-CN"),
-    ("Japanese", "Japanese", "ja-JP"),
-    ("Korean", "Korean", "ko-KR"),
-    ("Hindi", "Hindi", "hi-IN"),
-    ("Turkish", "Turkish", "tr-TR"),
-]
+/// Environment for bundled Python. In the DMG build, packages live in the copied
+/// MLX virtualenv site-packages while the executable comes from the embedded
+/// Python runtime.
+func sidecarEnvironment(projectDir: String) -> [String: String] {
+    var env = ProcessInfo.processInfo.environment
+    let pyver = "python3.12"
+    let candidatePaths = [
+        "\(projectDir)/experiments/mlx/.venv/lib/\(pyver)/site-packages",
+        "\(projectDir)/.venv/lib/\(pyver)/site-packages",
+    ].filter { FileManager.default.fileExists(atPath: $0) }
+
+    if !candidatePaths.isEmpty {
+        let existing = env["PYTHONPATH"].map { candidatePaths + [$0] } ?? candidatePaths
+        env["PYTHONPATH"] = existing.joined(separator: ":")
+    }
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["HF_HOME"] = "\(projectDir)/.cache/huggingface"
+    if projectDir.hasPrefix(Bundle.main.bundleURL.path) {
+        env["LIVECAPTION_PACKAGED"] = "1"
+    }
+    return env
+}
+
+/// The translator sidecar needs torch/transformers, which the Nemotron-only
+/// DMG does not bundle. Gate the bilingual feature on the dependency being
+/// present in one of the site-packages directories the sidecars import from.
+func translationAvailable(projectDir: String) -> Bool {
+    let pyver = "python3.12"
+    let candidates = [
+        "\(projectDir)/experiments/mlx/.venv/lib/\(pyver)/site-packages/torch",
+        "\(projectDir)/.venv/lib/\(pyver)/site-packages/torch",
+    ]
+    return candidates.contains { FileManager.default.fileExists(atPath: $0) }
+}
 
 // Translation target languages: (menu label, FLORES-200 code for NLLB). Keep in
 // sync with langmap.py TARGET_CHOICES.
@@ -51,11 +82,41 @@ let targetLanguages: [(label: String, flores: String)] = [
     ("Hindi", "hin_Deva"),
 ]
 
+/// Thread-safe, bounded capture of sidecar stdout/stderr. Keeping only the tail
+/// prevents noisy dependency logs from growing the app indefinitely while
+/// retaining the exception and structured error emitted at process exit.
+private final class SidecarDiagnosticBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+    private let limit = 32 * 1024
+
+    func append(_ chunk: Data) {
+        guard !chunk.isEmpty else { return }
+        lock.lock()
+        data.append(chunk)
+        if data.count > limit {
+            data.removeFirst(data.count - limit)
+        }
+        lock.unlock()
+    }
+
+    func text() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return String(decoding: data, as: UTF8.self)
+    }
+}
+
 final class AppController: NSObject, NSApplicationDelegate {
+    private let projectDir = resolveProjectDir()
     private let overlay = CaptionOverlay()
     private var client: SidecarClient<CaptionMessage>!
     private var capture: AudioCapture?
     private var sidecar: Process?
+    private var sidecarOutputPipe: Pipe?
+    private var sidecarStartupTimer: Timer?
+    private var sidecarGeneration = 0
+    private var engineFailure: String?
     private var statusItem: NSStatusItem!
 
     // Translation pipeline (optional; spawned only when bilingual is on).
@@ -67,13 +128,18 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var settingsWindow: SettingsWindow?
     private var everReceivedAudio = false
     private var audioWatchdog: Timer?
-    // Persisted settings. Backend defaults to Nemotron (first entry).
-    private var backendLabel = UserDefaults.standard.string(forKey: "backend") ?? backends[0].label
-    private var languageLabel = UserDefaults.standard.string(forKey: "language") ?? "Auto-detect"
+    private var backendCatalog: ASRBackendCatalog?
+    private var modelAssetStore: ASRModelAssetStore?
+    private var backendID = ""
+    private var languageCode = "auto"
+    private var requestedBackendID: String?
+    private var backendSwitch: BackendSwitchState?
+    private var rollbackLanguageCode: String?
     private var fontSize = UserDefaults.standard.object(forKey: "fontSize") as? Double ?? 26
     private var captionStyle = UserDefaults.standard.string(forKey: "captionStyle") ?? "Netflix"
     private var bilingual = UserDefaults.standard.bool(forKey: "bilingual")
     private var targetLabel = UserDefaults.standard.string(forKey: "targetLanguage") ?? "English"
+    private lazy var translationSupported = translationAvailable(projectDir: projectDir)
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Report the app's own Screen Recording state before anything prompts,
@@ -82,20 +148,45 @@ final class AppController: NSObject, NSApplicationDelegate {
         try? "screenRecordingGranted=\(granted)\n"
             .write(toFile: "/tmp/livecaption_perm.txt", atomically: true, encoding: .utf8)
 
-        spawnSidecar()
-
         client = SidecarClient<CaptionMessage> { [weak self] msg in
             self?.onASRMessage(msg)
         }
+        do {
+            let url = URL(fileURLWithPath: "\(projectDir)/config/asr-backends.json")
+            let catalog = try ASRBackendCatalog.load(from: url)
+            backendCatalog = catalog
+            modelAssetStore = try ASRModelAssetStore(
+                manifestDirectory: URL(fileURLWithPath: "\(projectDir)/models/manifests"))
+            backendID = catalog.migratedBackendID(
+                savedID: UserDefaults.standard.string(forKey: "backendID"),
+                legacyLabel: UserDefaults.standard.string(forKey: "backend"))
+            let backend = catalog.backend(id: backendID)!
+            let language = backend.languageState(
+                savedCode: UserDefaults.standard.string(forKey: "languageCode.\(backendID)")
+                    ?? UserDefaults.standard.string(forKey: "languageCode"),
+                legacyLabel: UserDefaults.standard.string(forKey: "language"))
+            languageCode = language.selectedCode
+            UserDefaults.standard.set(languageCode, forKey: "languageCode")
+            backendSwitch = BackendSwitchState(currentID: backendID)
+        } catch {
+            engineFailure = "ASR configuration error: \(error.localizedDescription)"
+            overlay.setStatus(engineFailure!)
+            overlay.show()
+        }
+        // A persisted bilingual=on from a dev setup must not survive into a
+        // build without the translator runtime.
+        if bilingual && !translationSupported { bilingual = false }
         overlay.setBilingual(bilingual)
         if bilingual { startTranslator() }
         client.onState = { [weak self] up in
+            guard let self else { return }
             // Only reflect engine state while actually captioning, so it doesn't
             // clobber a permission/no-audio message.
-            guard let self, self.captioning, !self.everReceivedAudio else { return }
-            self.overlay.setStatus(up ? "Listening…" : "Starting engine…")
+            guard self.engineFailure == nil,
+                  self.captioning, !self.everReceivedAudio else { return }
+            self.overlay.setStatus(up ? "Finalizing engine…" : "Starting engine…")
         }
-        client.start()
+        if backendCatalog != nil, spawnSidecar(backendID: backendID) { client.start() }
 
         setupMainMenu()
         setupMenuBar()
@@ -124,6 +215,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         capture?.stop()
+        sidecarGeneration += 1       // ignore the expected termination callback
+        sidecarStartupTimer?.invalidate()
+        sidecarOutputPipe?.fileHandleForReading.readabilityHandler = nil
         sidecar?.terminate()
         translatorSidecar?.terminate()
     }
@@ -133,6 +227,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     /// ASR message: render it, and (if bilingual) forward the source text to the
     /// translator.
     private func onASRMessage(_ msg: CaptionMessage) {
+        if msg.type == "ready" {
+            handleASRReady(msg)
+            return
+        }
         overlay.handle(msg)
         // Matched-pair mode: only completed chunks are translated, so the source
         // chunk and its translation can be shown together (paired by seq).
@@ -153,7 +251,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func sourceLangTag() -> String {
-        languages.first { $0.label == languageLabel }?.nemotron ?? "auto"
+        guard let backend = backendCatalog?.backend(id: backendID) else { return "auto" }
+        return backend.language(code: languageCode)?.prompt ?? languageCode
     }
 
     private func targetFlores() -> String {
@@ -180,16 +279,21 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func spawnTranslatorSidecar() {
         guard translatorSidecar == nil else { return }
+        guard translationSupported else {
+            NSLog("translator: runtime not bundled, skipping")
+            return
+        }
         let proj = resolveProjectDir()
-        let py = "\(proj)/.venv/bin/python"   // torch venv (NLLB lives here)
+        let py = resolvePythonExecutable(projectDir: proj, fallback: ".venv/bin/python")
         guard FileManager.default.isExecutableFile(atPath: py) else {
-            NSLog("translator: venv missing at \(py)")
+            NSLog("translator: python missing at \(py)")
             return
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: py)
         p.arguments = ["translate_sidecar.py", "--port", "8767"]
         p.currentDirectoryURL = URL(fileURLWithPath: proj)
+        p.environment = sidecarEnvironment(projectDir: proj)
         do { try p.run(); translatorSidecar = p }
         catch { NSLog("translator spawn failed: \(error)") }
     }
@@ -202,6 +306,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard on != captioning else { return }
         if on {
             guard ensureScreenPermission() else { return }  // stays off; shows guidance
+            // An earlier launch failure leaves the client stopped. Starting
+            // captions again is also an explicit retry after the user fixes the
+            // runtime/model problem.
+            if sidecar == nil {
+                if spawnSidecar(backendID: backendID) { client.start() } else { return }
+            }
             captioning = true
             everReceivedAudio = false
             overlay.clear()
@@ -257,7 +367,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         audioWatchdog = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) {
             [weak self] _ in
             guard let self, self.captioning else { return }
-            if self.everReceivedAudio {
+            if self.engineFailure != nil {
+                return  // preserve the actionable engine failure on screen
+            } else if self.everReceivedAudio {
                 self.audioWatchdog?.invalidate()
                 self.audioWatchdog = nil
             } else if !CGPreflightScreenCaptureAccess() {
@@ -295,61 +407,235 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     // MARK: - Sidecar lifecycle
 
-    private func spawnSidecar() {
-        let proj = resolveProjectDir()
-        let be = backends.first { $0.label == backendLabel } ?? backends[0]
-        let py = "\(proj)/\(be.venv)"
-        guard FileManager.default.isExecutableFile(atPath: py) else {
-            NSLog("sidecar: venv missing at \(py)")
-            overlay.setStatus("Engine env missing for \(be.label)")
-            overlay.show()
-            return
+    @discardableResult
+    private func spawnSidecar(backendID targetID: String) -> Bool {
+        sidecarGeneration += 1
+        let generation = sidecarGeneration
+        engineFailure = nil
+        sidecarStartupTimer?.invalidate()
+
+        guard let catalog = backendCatalog, let backend = catalog.backend(id: targetID) else {
+            showEngineFailure("Unknown ASR backend: \(targetID)", generation: generation)
+            return false
         }
-        // Nemotron is ~50x realtime, so transcribe far more often for a
-        // word-by-word live feel; Qwen re-transcribes a growing window, so ease off.
-        let (hop, interim) = be.id == "nemotron-mlx" ? ("0.2", "0.25") : ("0.5", "1.0")
-        var args = ["sidecar.py", "--backend", be.id, "--port", "8766",
-                    "--hop", hop, "--interim-every", interim]
-        if let lang = languages.first(where: { $0.label == languageLabel }) {
-            if be.id == "qwen" {
-                if let q = lang.qwen { args += ["--language", q] }  // omit for auto
-            } else {
-                args += ["--language", lang.nemotron]               // "auto", "fr-FR", ...
-            }
+        let proj = projectDir
+        let py = resolvePythonExecutable(projectDir: proj, fallback: backend.runtime.python)
+        guard FileManager.default.isExecutableFile(atPath: py) else {
+            NSLog("sidecar: python missing at \(py)")
+            showEngineFailure("Engine runtime missing for \(backend.displayName)", generation: generation)
+            return false
+        }
+        var args = ["sidecar.py", "--backend", backend.id,
+                    "--catalog", "config/asr-backends.json", "--port", "8766"]
+        if backend.capabilities.languageSelection != "automatic-only",
+           let prompt = backend.language(code: languageCode)?.prompt {
+            args += ["--language", prompt]
         }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: py)
         p.arguments = args
         p.currentDirectoryURL = URL(fileURLWithPath: proj)
+        p.environment = sidecarEnvironment(projectDir: proj)
+        requestedBackendID = backend.id
+
+        let pipe = Pipe()
+        let diagnostics = SidecarDiagnosticBuffer()
+        pipe.fileHandleForReading.readabilityHandler = { handle in
+            diagnostics.append(handle.availableData)
+        }
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.terminationHandler = { [weak self, weak p] process in
+            pipe.fileHandleForReading.readabilityHandler = nil
+            diagnostics.append(pipe.fileHandleForReading.readDataToEndOfFile())
+            let output = diagnostics.text()
+            DispatchQueue.main.async {
+                guard let self, let p,
+                      generation == self.sidecarGeneration,
+                      self.sidecar === p else { return }
+                self.sidecar = nil
+                self.sidecarOutputPipe = nil
+                self.sidecarStartupTimer?.invalidate()
+                self.sidecarStartupTimer = nil
+                NSLog("sidecar exited (%d):\n%@", process.terminationStatus, output)
+                let message = self.sidecarFailureMessage(
+                    exitCode: process.terminationStatus, diagnostics: output)
+                self.showEngineFailure(message, generation: generation)
+            }
+        }
         do {
             try p.run()
             sidecar = p
+            sidecarOutputPipe = pipe
+            sidecarStartupTimer = Timer.scheduledTimer(withTimeInterval: 90.0, repeats: false) {
+                [weak self, weak p] _ in
+                guard let self, let p,
+                      generation == self.sidecarGeneration,
+                      self.sidecar === p else { return }
+                self.showEngineFailure(
+                    "Engine startup timed out after 90 seconds", generation: generation)
+                p.terminate()
+            }
+            return true
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
             NSLog("sidecar spawn failed: \(error)")
+            showEngineFailure("Could not launch the caption engine: \(error.localizedDescription)",
+                              generation: generation)
+            return false
         }
     }
 
-    private func restartSidecar() {
+    private func showEngineFailure(_ message: String, generation: Int) {
+        guard generation == sidecarGeneration, engineFailure == nil else { return }
+        engineFailure = message
+        sidecarStartupTimer?.invalidate()
+        sidecarStartupTimer = nil
+        client?.stop()
+        if var state = backendSwitch {
+            let action = state.failed()
+            backendSwitch = state
+            if case .rollback(let rollbackID) = action {
+                if let rollbackLanguageCode { languageCode = rollbackLanguageCode }
+                overlay.clear()
+                overlay.setStatus("\(message) Restoring the previous engine…")
+                overlay.show()
+                restartSidecar(backendID: rollbackID, status: "Restoring previous engine…")
+                return
+            }
+        }
+        capture?.stop()
+        capture = nil
+        audioWatchdog?.invalidate()
+        audioWatchdog = nil
+        captioning = false
         overlay.clear()
-        overlay.setStatus("Starting engine…")
+        overlay.setStatus(message)
+        overlay.show()
+        if statusItem != nil { refreshMenu() }
+    }
+
+    private func handleASRReady(_ message: CaptionMessage) {
+        guard let catalog = backendCatalog,
+              let requestedBackendID,
+              message.protocolVersion == 1,
+              message.contractVersion == catalog.contractVersion,
+              message.backend == requestedBackendID,
+              let expected = catalog.backend(id: requestedBackendID),
+              message.capabilities == expected.capabilities else {
+            let details = "Engine readiness metadata does not match the requested backend contract"
+            showEngineFailure(details, generation: sidecarGeneration)
+            sidecar?.terminate()
+            return
+        }
+
+        sidecarStartupTimer?.invalidate()
+        sidecarStartupTimer = nil
+        engineFailure = nil
+        backendID = requestedBackendID
+        if var state = backendSwitch {
+            _ = state.ready(backendID: requestedBackendID)
+            backendSwitch = state
+        }
+        let languageState = expected.languageState(savedCode: languageCode)
+        languageCode = languageState.selectedCode
+        UserDefaults.standard.set(backendID, forKey: "backendID")
+        UserDefaults.standard.set(languageCode, forKey: "languageCode")
+        UserDefaults.standard.set(languageCode, forKey: "languageCode.\(backendID)")
+        rollbackLanguageCode = nil
+        settingsWindow?.updateBackends(backendOptions(), selectedID: backendID)
+        settingsWindow?.updateLanguages(languageState)
+        if captioning && !everReceivedAudio { overlay.setStatus("Listening…") }
+    }
+
+    private func sidecarFailureMessage(exitCode: Int32, diagnostics: String) -> String {
+        let prefix = "LIVECAPTION_STARTUP_ERROR "
+        if let line = diagnostics.split(whereSeparator: \Character.isNewline)
+            .last(where: { $0.hasPrefix(prefix) }) {
+            let json = String(line.dropFirst(prefix.count))
+            if let data = json.data(using: .utf8),
+               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let stage = object["stage"] as? String ?? "starting"
+                let kind = object["error"] as? String ?? "Error"
+                var detail = object["message"] as? String ?? "Unknown error"
+                detail = detail.replacingOccurrences(of: "\n", with: " ")
+                if detail.count > 180 { detail = String(detail.prefix(177)) + "…" }
+
+                if kind == "ModuleNotFoundError" {
+                    return "Engine dependency missing while \(stage): \(detail)"
+                }
+                if kind == "FileNotFoundError" {
+                    return "Caption model files are missing: \(detail)"
+                }
+                return "Engine failed while \(stage): \(detail)"
+            }
+        }
+
+        let lastLine = diagnostics.split(whereSeparator: \Character.isNewline).last.map(String.init)
+        if let lastLine, !lastLine.isEmpty {
+            let detail = lastLine.count > 180 ? String(lastLine.prefix(177)) + "…" : lastLine
+            return "Engine stopped (exit \(exitCode)): \(detail)"
+        }
+        return "Engine stopped unexpectedly (exit \(exitCode))"
+    }
+
+    private func restartSidecar(backendID targetID: String, status: String = "Starting engine…") {
+        overlay.clear()
+        overlay.setStatus(status)
+        engineFailure = nil
+        client.stop()
+        sidecarGeneration += 1       // invalidate the old process callback
+        sidecarStartupTimer?.invalidate()
+        sidecarStartupTimer = nil
+        sidecarOutputPipe?.fileHandleForReading.readabilityHandler = nil
+        sidecarOutputPipe = nil
         sidecar?.terminate()
         sidecar = nil
         // Give the OS a moment to release the port, then respawn.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.spawnSidecar()
+            guard let self else { return }
+            if self.spawnSidecar(backendID: targetID) { self.client.start() }
         }
     }
 
     // MARK: - Settings
 
+    private func backendAvailability(_ backend: ASRBackendDefinition) -> (Bool, String?) {
+        let python = resolvePythonExecutable(projectDir: projectDir, fallback: backend.runtime.python)
+        guard FileManager.default.isExecutableFile(atPath: python) else {
+            return (false, "Runtime missing at \(python)")
+        }
+        guard let modelAssetStore else {
+            return (false, "Model manifest registry is unavailable")
+        }
+        let asset = modelAssetStore.availability(
+            assetID: backend.modelAsset, projectDir: projectDir)
+        guard asset.available else { return (false, asset.reason) }
+        return (true, nil)
+    }
+
+    private func backendOptions() -> [ASRBackendOption] {
+        backendCatalog?.backends.map { backend in
+            let availability = backendAvailability(backend)
+            return ASRBackendOption(
+                id: backend.id, label: backend.displayName,
+                available: availability.0, unavailableReason: availability.1)
+        } ?? []
+    }
+
     private func openSettings() {
+        guard let backend = backendCatalog?.backend(id: backendID) else {
+            overlay.setStatus(engineFailure ?? "ASR backend catalog is unavailable")
+            overlay.show()
+            return
+        }
         if settingsWindow == nil {
             let win = SettingsWindow(
-                backendLabels: backends.map { $0.label }, currentBackend: backendLabel,
-                languageLabels: languages.map { $0.label }, currentLanguage: languageLabel,
+                backendOptions: backendOptions(), currentBackendID: backendID,
+                languageState: backend.languageState(savedCode: languageCode),
                 styleLabels: ["Netflix", "HUD", "Transparent"], currentStyle: captionStyle,
                 currentFont: CGFloat(fontSize),
-                bilingual: bilingual,
+                bilingual: bilingual, translationAvailable: translationSupported,
                 targetLabels: targetLanguages.map { $0.label }, currentTarget: targetLabel)
             win.onBackend = { [weak self] in self?.setBackend($0) }
             win.onLanguage = { [weak self] in self?.setLanguage($0) }
@@ -362,18 +648,42 @@ final class AppController: NSObject, NSApplicationDelegate {
         settingsWindow?.show()
     }
 
-    private func setBackend(_ label: String) {
-        guard label != backendLabel else { return }
-        backendLabel = label
-        UserDefaults.standard.set(label, forKey: "backend")
-        restartSidecar()
+    private func setBackend(_ targetID: String) {
+        guard targetID != backendID,
+              let target = backendCatalog?.backend(id: targetID) else { return }
+        let availability = backendAvailability(target)
+        guard availability.0 else {
+            overlay.clear()
+            overlay.setStatus("\(target.displayName) is unavailable: \(availability.1 ?? "preflight failed")")
+            overlay.show()
+            settingsWindow?.updateBackends(backendOptions(), selectedID: backendID)
+            return
+        }
+        rollbackLanguageCode = languageCode
+        let targetLanguage = target.languageState(
+            savedCode: UserDefaults.standard.string(forKey: "languageCode.\(targetID)"))
+        languageCode = targetLanguage.selectedCode
+        settingsWindow?.updateLanguages(targetLanguage)
+        if var state = backendSwitch {
+            state.begin(targetID: targetID)
+            backendSwitch = state
+        } else {
+            var state = BackendSwitchState(currentID: backendID)
+            state.begin(targetID: targetID)
+            backendSwitch = state
+        }
+        restartSidecar(backendID: targetID)
     }
 
-    private func setLanguage(_ label: String) {
-        guard label != languageLabel else { return }
-        languageLabel = label
-        UserDefaults.standard.set(label, forKey: "language")
-        restartSidecar()
+    private func setLanguage(_ code: String) {
+        guard code != languageCode,
+              let backend = backendCatalog?.backend(id: backendID),
+              backend.language(code: code) != nil,
+              backend.capabilities.languageSelection != "automatic-only" else { return }
+        languageCode = code
+        UserDefaults.standard.set(code, forKey: "languageCode")
+        UserDefaults.standard.set(code, forKey: "languageCode.\(backendID)")
+        restartSidecar(backendID: backendID)
     }
 
     private func setStyle(_ label: String) {
@@ -389,7 +699,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func setBilingual(_ on: Bool) {
-        guard on != bilingual else { return }
+        guard on != bilingual, !on || translationSupported else { return }
         bilingual = on
         UserDefaults.standard.set(on, forKey: "bilingual")
         overlay.setBilingual(on)

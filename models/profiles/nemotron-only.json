@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "id": "nemotron-only",
+  "backends": ["nemotron-mlx"],
+  "runtimes": ["mlx"],
+  "modelAssets": ["nemotron-mlx-8bit"]
+}

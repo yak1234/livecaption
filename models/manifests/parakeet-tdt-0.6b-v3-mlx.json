@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "assetID": "parakeet-tdt-0.6b-v3-mlx",
+  "upstream": {
+    "repository": "mlx-community/parakeet-tdt-0.6b-v3",
+    "revision": "ed2b7e8c15f9aaa0b5772e2efb986255eaef7e15"
+  },
+  "localPath": "experiments/mlx/parakeet-tdt-0.6b-v3-mlx",
+  "runtime": {"environment": "mlx", "architecture": "arm64", "minimumMacOS": "14.0"},
+  "license": {"identifier": "CC-BY-4.0", "url": "https://creativecommons.org/licenses/by/4.0/legalcode"},
+  "attribution": "Parakeet TDT 0.6B v3 © NVIDIA Corporation, licensed CC BY 4.0. Converted to MLX by senstella using the conversion identified in the upstream model card.",
+  "notices": ["notices/PARAKEET-CC-BY-4.0-NOTICE.txt"],
+  "conversion": {
+    "sourceRepository": "nvidia/parakeet-tdt-0.6b-v3",
+    "sourceRevision": "7c35754d166cca382ad1e53e68b01e7c575f3a1d",
+    "method": "https://gist.github.com/senstella/77178bb5d6ec67bf8c54705a5f490bed"
+  },
+  "files": [
+    {"path": "README.md", "bytes": 1081, "sha256": "724e3ba46903986ff6caeb8fddb7495c06b5a7a8d908f11e43cc0a7e136b5e23"},
+    {"path": "config.json", "bytes": 244093, "sha256": "f320f1292511f34ec47f513755fe20fd01dbfc09a925d42730e66059a6e1ef4c"},
+    {"path": "model.safetensors", "bytes": 2508288736, "sha256": "05e01c7f396c298cf7d23f61da7b504adeab698f0aaeafd9c82d198625464592"},
+    {"path": "tokenizer.model", "bytes": 360916, "sha256": "eacec2b0a77f336d4a2ca4a25a7047575d3c2b74de47e997f4c205126ed3135e"},
+    {"path": "tokenizer.vocab", "bytes": 101024, "sha256": "41130ff456706304a1adec782ccc9e003c4d417e8e324353d281be958cac4e17"},
+    {"path": "vocab.txt", "bytes": 46772, "sha256": "3cde1409fd78783a79b29ed4d32da57c746993856f7c8263bcb905d2e5839db7"}
+  ]
+}

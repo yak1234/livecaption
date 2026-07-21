@@ -1,0 +1,122 @@
+{
+  "schemaVersion": 1,
+  "contractVersion": 1,
+  "backends": [
+    {
+      "id": "nemotron-mlx",
+      "displayName": "Nemotron (fast, broad language coverage)",
+      "adapter": "nemotron-mlx",
+      "modelAsset": "nemotron-mlx-8bit",
+      "runtime": {
+        "environment": "mlx",
+        "python": "experiments/mlx/.venv/bin/python"
+      },
+      "capabilities": {
+        "timestamps": true,
+        "punctuation": true,
+        "detectedLanguage": false,
+        "languageSelection": "forced",
+        "supportedLanguages": [
+          {"label": "Auto-detect", "code": "auto", "prompt": "auto"},
+          {"label": "English", "code": "en", "prompt": "en-US"},
+          {"label": "French", "code": "fr", "prompt": "fr-FR"},
+          {"label": "Spanish", "code": "es", "prompt": "es-ES"},
+          {"label": "German", "code": "de", "prompt": "de-DE"},
+          {"label": "Italian", "code": "it", "prompt": "it-IT"},
+          {"label": "Portuguese", "code": "pt", "prompt": "pt-BR"},
+          {"label": "Dutch", "code": "nl", "prompt": "nl-NL"},
+          {"label": "Russian", "code": "ru", "prompt": "ru-RU"},
+          {"label": "Arabic", "code": "ar", "prompt": "ar-AR"},
+          {"label": "Chinese", "code": "zh", "prompt": "zh-CN"},
+          {"label": "Japanese", "code": "ja", "prompt": "ja-JP"},
+          {"label": "Korean", "code": "ko", "prompt": "ko-KR"},
+          {"label": "Hindi", "code": "hi", "prompt": "hi-IN"},
+          {"label": "Turkish", "code": "tr", "prompt": "tr-TR"}
+        ]
+      },
+      "tuning": {
+        "hop": 0.2,
+        "interimEvery": 0.25,
+        "maxWindow": 10.0,
+        "chunkSoft": 2.0,
+        "chunkHard": 4.0,
+        "pause": 0.3,
+        "commitLag": 0.5
+      }
+    },
+    {
+      "id": "parakeet-mlx",
+      "displayName": "Parakeet TDT 0.6B v3 (European languages)",
+      "adapter": "parakeet-mlx",
+      "modelAsset": "parakeet-tdt-0.6b-v3-mlx-8bit",
+      "runtime": {
+        "environment": "mlx",
+        "python": "experiments/mlx/.venv/bin/python"
+      },
+      "capabilities": {
+        "timestamps": true,
+        "punctuation": true,
+        "detectedLanguage": false,
+        "languageSelection": "automatic-only",
+        "supportedLanguages": [
+          {"label": "Auto-detect (25 European languages)", "code": "auto"},
+          {"label": "Bulgarian", "code": "bg"}, {"label": "Croatian", "code": "hr"},
+          {"label": "Czech", "code": "cs"}, {"label": "Danish", "code": "da"},
+          {"label": "Dutch", "code": "nl"}, {"label": "English", "code": "en"},
+          {"label": "Estonian", "code": "et"}, {"label": "Finnish", "code": "fi"},
+          {"label": "French", "code": "fr"}, {"label": "German", "code": "de"},
+          {"label": "Greek", "code": "el"}, {"label": "Hungarian", "code": "hu"},
+          {"label": "Italian", "code": "it"}, {"label": "Latvian", "code": "lv"},
+          {"label": "Lithuanian", "code": "lt"}, {"label": "Maltese", "code": "mt"},
+          {"label": "Polish", "code": "pl"}, {"label": "Portuguese", "code": "pt"},
+          {"label": "Romanian", "code": "ro"}, {"label": "Slovak", "code": "sk"},
+          {"label": "Slovenian", "code": "sl"}, {"label": "Spanish", "code": "es"},
+          {"label": "Swedish", "code": "sv"}, {"label": "Russian", "code": "ru"},
+          {"label": "Ukrainian", "code": "uk"}
+        ]
+      },
+      "tuning": {
+        "hop": 0.2,
+        "interimEvery": 0.75,
+        "maxWindow": 10.0,
+        "chunkSoft": 2.0,
+        "chunkHard": 4.0,
+        "pause": 0.3,
+        "commitLag": 0.6
+      }
+    },
+    {
+      "id": "qwen",
+      "displayName": "Qwen3 ASR 0.6B (development)",
+      "adapter": "qwen",
+      "modelAsset": "qwen3-asr-0.6b",
+      "runtime": {
+        "environment": "torch",
+        "python": ".venv/bin/python"
+      },
+      "capabilities": {
+        "timestamps": false,
+        "punctuation": true,
+        "detectedLanguage": true,
+        "languageSelection": "hint",
+        "supportedLanguages": [
+          {"label": "Auto-detect", "code": "auto"},
+          {"label": "English", "code": "en", "prompt": "English"},
+          {"label": "French", "code": "fr", "prompt": "French"},
+          {"label": "Spanish", "code": "es", "prompt": "Spanish"},
+          {"label": "German", "code": "de", "prompt": "German"},
+          {"label": "Arabic", "code": "ar", "prompt": "Arabic"}
+        ]
+      },
+      "tuning": {
+        "hop": 0.5,
+        "interimEvery": 1.0,
+        "maxWindow": 10.0,
+        "chunkSoft": 2.0,
+        "chunkHard": 4.0,
+        "pause": 0.3,
+        "commitLag": 0.5
+      }
+    }
+  ]
+}
