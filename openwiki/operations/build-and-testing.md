@@ -70,6 +70,15 @@ cd app && swift test
 - `--settings`: Opens the `SettingsWindow` immediately on launch.
 - `--log-perm`: Writes `screenRecordingGranted=<true|false>` to `/tmp/livecaption_perm.txt` on launch before prompting (also enabled automatically with `--test-wav`).
 
+## Git Hooks (OpenWiki Auto-Update)
+
+A tracked `pre-push` hook at `.githooks/pre-push` keeps `openwiki/` synced with pushed code changes:
+
+- **Enable on a fresh clone**: `git config core.hooksPath .githooks` (already enabled in this checkout).
+- **How it works**: On `git push`, if any non-`openwiki/` files changed since `openwiki/.last-update.json`'s `gitHead`, the hook invokes `/openwiki-update` via `agy -p "/openwiki-update" --mode auto` (falling back to `claude -p "/openwiki-update"`, or a custom `$OPENWIKI_UPDATE_CMD`). If no non-wiki files changed, it exits immediately.
+- **Commit & re-push**: Because Git snapshots the push SHA before `pre-push` runs, when `/openwiki-update` modifies docs the hook commits `openwiki/` cleanly and stops that push so the next `git push` (which passes immediately) includes the updated wiki commit.
+- **Bypass when needed**: `SKIP_OPENWIKI=1 git push`.
+
 ## Legacy Python Sidecars & Non-Shipping Prototypes
 
 The repository retains two non-shipping areas from earlier iterations — avoid modifying them when changing the shipping Swift app unless explicitly asked:
