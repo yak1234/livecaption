@@ -43,18 +43,13 @@ See [OpenWiki Quickstart](../quickstart.md) for the overall repo map, and [Overl
 
 | Component | Execution Context | Notes |
 |---|---|---|
-| `AppController` (`main.swift`) | Main thread / `@MainActor` (for async model load) | Relays ASR & translation updates to `CaptionOverlay` |
-| `AudioCapture` | `livecaption.audio` serial queue + unstructured `Task`s for `SCStream` control | Invokes `onPCM` on `livecaption.audio`; invokes `onError` on main queue |
-| `SpeechEngine` | `NSLock` inbox + `livecaption.speech` serial queue (`.userInitiated`) | Dispatches `CaptionMessage` callbacks onto `DispatchQueue.main` |
-| `Translator` | Swift `actor` (`Task` started/cancelled by `AppController`) | Dispatches `TranslationMessage` callbacks onto `DispatchQueue.main` via `AppController` |
+| `AppController` (`main.swift`) | `@MainActor` | Relays ASR & translation updates to `CaptionOverlay`; `everReceivedAudio` uses `OSAllocatedUnfairLock` |
+| `AudioCapture` | `livecaption.audio` serial queue + `@MainActor`-serialized `controlTask` chain | Serializes `start()`, `stop()`, and `setTargetApp(_:)` to prevent stream leaks or dropped filter updates; invokes `onPCM` on `livecaption.audio` and `onError` on main |
+| `SpeechEngine` | `NSLock` inbox + `livecaption.speech` serial queue (`.userInitiated`) | `@unchecked Sendable`; `reset()` clears buffered PCM & resets `StreamChunker` when stopping captions; dispatches `CaptionMessage` onto `DispatchQueue.main` |
+| `Translator` | Swift `actor` (`Task` started/cancelled by `AppController`) | Parks on a `CheckedContinuation` when idle (zero timer wakeups); dispatches `TranslationMessage` onto `@MainActor` |
 
 ## Known Caveats & Watch-Outs
 
-- **Async control races in `AudioCapture`**: `start()`, `stop()`, and `setTargetApp(_:)` are not serialized against each other yet — calling `stop()` before `startCapture()` finishes can leak a stream, and calling `setTargetApp(_:)` while `start()` is still awaiting `SCShareableContent` can be dropped.
-- **Stop-captions state cleanup**: `setCaptioning(false)` in `main.swift` stops `AudioCapture` and resets `Translator`, but does not currently reset `SpeechEngine`'s `pendingPCM` or `StreamChunker` buffer.
-- **`everReceivedAudio` thread safety**: Written on `livecaption.audio` in `makeCapture()` and read on the main thread by `audioWatchdog` and `loadSpeech()`.
-- **Unused `translationSession` counter**: `AppController.translationSession` in `main.swift` is a leftover from the old TCP translation sidecar and is no longer read (`Translator.generation` handles stale result rejection).
-- **Idle polling in `Translator.run`**: Sleeps in 30 ms intervals when no jobs are pending.
 - **Core Audio Process Tap alternative**: If `ScreenCaptureKit` per-app filtering ever interferes with protected/iPadOS video surfaces, `AudioCapture.swift` is the only file coupled to `ScreenCaptureKit` and can be swapped to macOS 14.2+ Core Audio Process Taps (`AudioHardwareCreateProcessTap`) without touching ASR, translation, or overlay code.
 
 ## Where to Start & Relevant Tests

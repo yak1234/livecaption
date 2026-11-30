@@ -56,11 +56,11 @@ Window attachment is split into three focused files:
 - **Menu bar (`NSMenuDelegate`)**: Rebuilds live on `menuWillOpen(_:)` so **Attach to Window** / **Switch Attached Window** always lists current on-screen windows with known video players sorted to the top, alongside **Detach**, per-app **Auto-Attach**, and **Capture Only `<App>` Audio**.
 - **Settings (`SettingsWindow.swift`)**: Exposes Language, Caption style, Caption size (`16–48pt`), Bilingual toggle + Translate to language, and Window snap options (auto-attach, auto click-through, isolate attached audio, and Forget Saved Positions).
 
-## Known Caveats & Watch-Outs
+## Key Invariants & Watch-Outs
 
-- **`attach(to:)` ordering bug**: In `WindowAttachmentManager.attach(to:)`, `emitFrame` currently runs before `onAttachmentChanged`, so `CaptionOverlay.setAttached(true)` captures the already-moved target frame as `savedFreeFrame` and lets `"CaptionOverlayFrame"` overwrite the free-floating position. Reordering `onAttachmentChanged` before `emitFrame` fixes both.
-- **Interrupted drags**: If Mission Control or a Space switch interrupts a drag before `mouseUp`, `OverlayContainer.isDragging` and `WindowAttachmentManager.userInteracting` can remain `true` until `hide()` or `setLocked(true)` runs.
-- **Height-change relayout bounce**: When `fitPanelHeight` changes panel height, `WindowAttachmentManager`'s next tick sees a height delta against `lastAppliedFrame` and triggers one redundant `applyProgrammaticFrame` pass.
+- **Attach callback ordering**: `WindowAttachmentManager.attach(to:)` fires `onAttachmentChanged` *before* `emitFrame` so `CaptionOverlay.setAttached(true)` snapshots the free-floating frame and disables `"CaptionOverlayFrame"` autosave prior to repositioning (regression-tested in `WindowAttachmentTests`).
+- **Interrupted drag recovery**: `CaptionOverlay` cancels in-flight drags on `windowDidResignKey` and `NSWorkspace.activeSpaceDidChangeNotification` so Mission Control or Space switches never leave `userInteracting` stuck `true`.
+- **Height-change deduplication**: `WindowAttachmentManager.emitFrame` compares `(origin.x, origin.y, width)` and only re-emits on height changes if the target window shrunk enough to clip `CaptionOverlay`'s auto-fitted height.
 
 ## Where to Start & Relevant Tests
 

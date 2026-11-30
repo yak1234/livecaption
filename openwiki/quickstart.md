@@ -45,7 +45,7 @@ WindowAttachmentManager.swift (CGWindowListCopyWindowInfo + NSWorkspace)
 # 1. Ensure Xcode's Metal Toolchain is installed (required to compile mlx-swift shaders)
 xcodebuild -downloadComponent MetalToolchain
 
-# 2. Run all Swift unit tests (22 tests across 3 suites)
+# 2. Run all Swift unit tests (23 tests across 3 suites)
 cd app && swift test
 
 # 3. Build and sign LiveCaption.app at the repository root

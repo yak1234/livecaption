@@ -52,7 +52,7 @@ SwiftPM builds (`swift test` or `swift build -c release`) can occasionally omit 
 
 ### Swift Unit Test Suite (`app/Tests/LiveCaptionTests/`)
 
-Run all 22 unit tests:
+Run all 23 unit tests:
 
 ```bash
 cd app && swift test
@@ -62,13 +62,13 @@ cd app && swift test
 |---|---|
 | `StreamChunkerTests.swift` (11 tests) | Sentence/clause/hard-limit/pause cuts, decimals (`3.5`), CJK unspaced scripts, late punctuation cleanup, `SpeechEngine.pieces` & `newText` revisions, `SpeechEngine.trimPCMBuffer` & `rms` silence measurement |
 | `RollingTextStreamTests.swift` (5 tests) | Latest-finalized + live pending history cap, brief interjection continuity, stale provisional rejection, active (`4.5s`) and idle (`6.0s`) expiry, `syncMinimumSeq` cross-pill alignment with 1-chunk grace lag |
-| `WindowAttachmentTests.swift` (6 tests) | Quartz↔Cocoa multi-display coordinate round-trips, relative placement across resize/fullscreen/narrow windows, magnetic center snap & detach hysteresis, occlusion detection (same-PID ignore, corner overlap vs covered caption bar), fullscreen detection, `AttachmentStore` persistence & browser heuristics |
+| `WindowAttachmentTests.swift` (7 tests) | Quartz↔Cocoa multi-display coordinate round-trips, relative placement across resize/fullscreen/narrow windows, `attach(to:)` callback ordering, magnetic center snap & detach hysteresis, occlusion detection (same-PID ignore, corner overlap vs covered caption bar), fullscreen detection, `AttachmentStore` persistence & browser heuristics |
 
 ### CLI Debug / Smoke-Test Flags (`app/Sources/LiveCaption/main.swift`)
 
 - `--test-wav <path>`: Bypasses `ScreenCaptureKit` and streams a local 16 kHz mono 16-bit WAV file (skipping the 44-byte header) in real-time 100 ms frames into `SpeechEngine`, printing finalized `SRC <seq>:` and `TGT <seq>:` lines to stdout. Useful for deterministic ASR/translation evaluation without live system audio.
 - `--settings`: Opens the `SettingsWindow` immediately on launch.
-- Startup permission probe: On launch, `main.swift` writes `screenRecordingGranted=<true|false>` to `/tmp/livecaption_perm.txt` before prompting so permission persistence across rebuilds can be checked externally.
+- `--log-perm`: Writes `screenRecordingGranted=<true|false>` to `/tmp/livecaption_perm.txt` on launch before prompting (also enabled automatically with `--test-wav`).
 
 ## Legacy Python Sidecars & Non-Shipping Prototypes
 
