@@ -186,11 +186,12 @@ final class WindowAttachmentManager {
             in: window.frame,
             currentHeight: captionHeightProvider()
         )
-        emitFrame(resolved, visible: true)
-
+        // Notify attachment state BEFORE moving the panel so CaptionOverlay saves
+        // its free-floating frame and disables autosave prior to repositioning.
         if changed {
             onAttachmentChanged?(window)
         }
+        emitFrame(resolved, visible: true)
         updateTimerCadence()
     }
 
@@ -354,19 +355,21 @@ final class WindowAttachmentManager {
     }
 
     private func emitFrame(_ frame: NSRect, visible: Bool) {
-        let frameChanged = lastAppliedFrame.map { !framesNearlyEqual($0, frame) } ?? true
+        // Ignore pure height changes driven by CaptionOverlay.fitPanelHeight unless
+        // the target window shrunk enough to clip the current caption height.
+        let posOrWidthChanged = lastAppliedFrame.map { !positionAndWidthNearlyEqual($0, frame) } ?? true
+        let heightClipped = frame.height < captionHeightProvider() - 1
         let visChanged = lastAppliedVisible != visible
-        guard frameChanged || visChanged else { return }
+        guard posOrWidthChanged || heightClipped || visChanged else { return }
         lastAppliedFrame = frame
         lastAppliedVisible = visible
         onFrameUpdate?(frame, visible)
     }
 
-    private func framesNearlyEqual(_ a: NSRect, _ b: NSRect) -> Bool {
+    private func positionAndWidthNearlyEqual(_ a: NSRect, _ b: NSRect) -> Bool {
         abs(a.origin.x - b.origin.x) < 0.5
             && abs(a.origin.y - b.origin.y) < 0.5
             && abs(a.size.width - b.size.width) < 0.5
-            && abs(a.size.height - b.size.height) < 0.5
     }
 
     // MARK: - Adaptive Polling & Workspace Notifications

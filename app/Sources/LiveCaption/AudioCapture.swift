@@ -4,7 +4,7 @@ import Foundation
 import ScreenCaptureKit
 
 /// Identifies a specific running app whose audio should be captured in isolation.
-struct AudioTargetApp: Equatable {
+struct AudioTargetApp: Equatable, Sendable {
     let pid: pid_t
     let bundleIdentifier: String?
 }
@@ -15,25 +15,32 @@ struct AudioTargetApp: Equatable {
 /// stream is required by the API but ignored. Requires Screen Recording permission.
 @available(macOS 13.0, *)
 final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
-    private var stream: SCStream?
-    private var targetApp: AudioTargetApp?
-    private let onPCM: (Data) -> Void
-    private let onError: (String) -> Void
+    @MainActor private var stream: SCStream?
+    @MainActor private var desiredTargetApp: AudioTargetApp?
+    @MainActor private var appliedTargetApp: AudioTargetApp?
+    @MainActor private var isStopped = false
+    @MainActor private var controlTask: Task<Void, Never>?
+
+    private let onPCM: @Sendable (Data) -> Void
+    private let onError: @Sendable (String) -> Void
     private let queue = DispatchQueue(label: "livecaption.audio")
 
+    @MainActor
     init(
         targetApp: AudioTargetApp? = nil,
-        onPCM: @escaping (Data) -> Void,
-        onError: @escaping (String) -> Void = { _ in }
+        onPCM: @escaping @Sendable (Data) -> Void,
+        onError: @escaping @Sendable (String) -> Void = { _ in }
     ) {
-        self.targetApp = targetApp
+        self.desiredTargetApp = targetApp
         self.onPCM = onPCM
         self.onError = onError
+        super.init()
     }
 
     private func fail(_ msg: String) {
         NSLog("AudioCapture: \(msg)")
-        DispatchQueue.main.async { self.onError(msg) }
+        let onError = self.onError
+        DispatchQueue.main.async { onError(msg) }
     }
 
     private func makeFilter(
@@ -52,64 +59,111 @@ final class AudioCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return (SCContentFilter(display: display, excludingWindows: []), "system audio")
     }
 
-    /// Live-switches between capturing a single attached app's audio and all system audio
-    /// without restarting the capture stream.
-    func setTargetApp(_ target: AudioTargetApp?) {
-        guard target != targetApp else { return }
-        targetApp = target
-        guard let stream else { return }
-        Task {
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(
-                    false, onScreenWindowsOnly: false)
-                guard let display = content.displays.first else { return }
-                let (filter, desc) = makeFilter(content: content, display: display, target: target)
-                try await stream.updateContentFilter(filter)
-                NSLog("AudioCapture: updated filter -> \(desc)")
-            } catch {
-                NSLog("AudioCapture: failed to update content filter: \(error.localizedDescription)")
-            }
+    @MainActor
+    private func enqueueControl(_ operation: @escaping @MainActor () async -> Void) {
+        let previous = controlTask
+        controlTask = Task { @MainActor in
+            await previous?.value
+            await operation()
         }
     }
 
+    /// Live-switches between capturing a single attached app's audio and all system audio
+    /// without restarting the capture stream. Serialized against `start()` and `stop()`.
+    @MainActor
+    func setTargetApp(_ target: AudioTargetApp?) {
+        guard target != desiredTargetApp else { return }
+        desiredTargetApp = target
+        enqueueControl { [weak self] in
+            await self?.performFilterUpdate()
+        }
+    }
+
+    @MainActor
     func start() {
-        let initialTarget = targetApp
-        Task {
-            do {
-                let content = try await SCShareableContent.excludingDesktopWindows(
-                    false, onScreenWindowsOnly: false)
-                guard let display = content.displays.first else {
-                    fail("no display found"); return
-                }
-                let (filter, desc) = makeFilter(
-                    content: content, display: display, target: initialTarget)
+        isStopped = false
+        enqueueControl { [weak self] in
+            await self?.performStart()
+        }
+    }
 
-                let cfg = SCStreamConfiguration()
-                cfg.capturesAudio = true
-                cfg.sampleRate = 16000
-                cfg.channelCount = 1
-                cfg.excludesCurrentProcessAudio = true
-                cfg.width = 2
-                cfg.height = 2
-                cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+    @MainActor
+    func stop() {
+        isStopped = true
+        let active = stream
+        stream = nil
+        appliedTargetApp = nil
+        active?.stopCapture { _ in }
+    }
 
-                let s = SCStream(filter: filter, configuration: cfg, delegate: self)
-                try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
-                // Video is required and ignored, but with no receiver registered
-                // ScreenCaptureKit logs an error for every frame it can't deliver.
-                try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-                try await s.startCapture()
-                self.stream = s
-                NSLog("AudioCapture: started (16 kHz mono, \(desc))")
-            } catch {
+    @MainActor
+    private func performStart() async {
+        guard !isStopped, stream == nil else { return }
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: false)
+            guard !isStopped, stream == nil else { return }
+            guard let display = content.displays.first else {
+                fail("no display found"); return
+            }
+
+            let target = desiredTargetApp
+            let (filter, desc) = makeFilter(content: content, display: display, target: target)
+
+            let cfg = SCStreamConfiguration()
+            cfg.capturesAudio = true
+            cfg.sampleRate = 16000
+            cfg.channelCount = 1
+            cfg.excludesCurrentProcessAudio = true
+            cfg.width = 2
+            cfg.height = 2
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 1)
+
+            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+            try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: queue)
+            // Video is required and ignored, but with no receiver registered
+            // ScreenCaptureKit logs an error for every frame it can't deliver.
+            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            try await s.startCapture()
+
+            if isStopped {
+                try? await s.stopCapture()
+                return
+            }
+
+            self.stream = s
+            self.appliedTargetApp = target
+            NSLog("AudioCapture: started (16 kHz mono, \(desc))")
+
+            if desiredTargetApp != appliedTargetApp {
+                await performFilterUpdate()
+            }
+        } catch {
+            if !isStopped {
                 fail("failed to start: \(error.localizedDescription)")
             }
         }
     }
 
-    func stop() {
-        stream?.stopCapture { _ in }
-        stream = nil
+    @MainActor
+    private func performFilterUpdate() async {
+        guard !isStopped, let activeStream = stream, desiredTargetApp != appliedTargetApp else { return }
+        let target = desiredTargetApp
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(
+                false, onScreenWindowsOnly: false)
+            guard !isStopped, stream === activeStream, desiredTargetApp == target else { return }
+            guard let display = content.displays.first else { return }
+            let (filter, desc) = makeFilter(content: content, display: display, target: target)
+            try await activeStream.updateContentFilter(filter)
+            guard !isStopped, stream === activeStream else { return }
+            appliedTargetApp = target
+            NSLog("AudioCapture: updated filter -> \(desc)")
+        } catch {
+            if !isStopped {
+                NSLog("AudioCapture: failed to update content filter: \(error.localizedDescription)")
+            }
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {

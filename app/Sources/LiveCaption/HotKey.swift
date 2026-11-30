@@ -24,8 +24,11 @@ final class HotKeyCenter {
         actions[id] = action
         let hotKeyID = EventHotKeyID(signature: OSType(0x4C434150), id: id) // 'LCAP'
         var ref: EventHotKeyRef?
-        RegisterEventHotKey(keyCode, modifiers, hotKeyID,
-                            GetApplicationEventTarget(), 0, &ref)
+        let status = RegisterEventHotKey(keyCode, modifiers, hotKeyID,
+                                         GetApplicationEventTarget(), 0, &ref)
+        if status != noErr {
+            NSLog("HotKeyCenter: RegisterEventHotKey(keyCode: \(keyCode)) failed with status \(status)")
+        }
         refs.append(ref)
     }
 

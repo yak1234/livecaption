@@ -3,7 +3,7 @@ import NemotronStreamingASR
 
 /// A caption update. `seq` identifies a chunk: in-progress text ("caption") uses
 /// the next id, and its "final" reuses that id.
-struct CaptionMessage {
+struct CaptionMessage: Sendable {
     let type: String              // "caption" | "final"
     let seq: Int
     var pending: String? = nil
@@ -12,7 +12,9 @@ struct CaptionMessage {
 
 /// Nemotron streaming speech-to-text on Core ML. Audio goes in as 16 kHz mono
 /// int16 PCM; caption updates come out on the main queue.
-final class SpeechEngine {
+/// Thread-safe: `pendingPCM`/`draining` are guarded by `bufferLock`; all other state
+/// is touched exclusively on the serial `livecaption.speech` queue.
+final class SpeechEngine: @unchecked Sendable {
     private static let sampleRate = 16_000.0
     // Text arrives in bursts, one per 320 ms encoder chunk, so a gap that long
     // isn't a pause.
@@ -71,6 +73,17 @@ final class SpeechEngine {
         clearBufferedPCM()
         queue.async {
             self.language = language
+            self.chunker = Self.makeChunker(now: Double(self.heard) / Self.sampleRate)
+            self.lastPending = ""
+            self.silentDuration = 0
+            self.startSession()
+        }
+    }
+
+    /// Clear buffered PCM and start a clean streaming session (e.g. when stopping captions).
+    func reset() {
+        clearBufferedPCM()
+        queue.async {
             self.chunker = Self.makeChunker(now: Double(self.heard) / Self.sampleRate)
             self.lastPending = ""
             self.silentDuration = 0

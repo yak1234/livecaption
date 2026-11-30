@@ -162,4 +162,31 @@ final class WindowAttachmentTests: XCTestCase {
         XCTAssertEqual(reloaded.count, 0)
         XCTAssertNil(AttachmentStore(defaults: defaults).placement(forAppKey: "com.nakiostudio.uhf.ios"))
     }
+
+    func testAttachNotifiesAttachmentChangedBeforeEmittingFrame() {
+        let suiteName = "LiveCaptionTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let manager = WindowAttachmentManager(store: AttachmentStore(defaults: defaults))
+        var events: [String] = []
+        manager.onAttachmentChanged = { target in
+            events.append(target == nil ? "detached" : "attached")
+        }
+        manager.onFrameUpdate = { _, _ in
+            events.append("frame")
+        }
+
+        let target = TrackedWindowInfo(
+            windowID: 101,
+            ownerPID: 5555,
+            bundleIdentifier: "com.nakiostudio.uhf.ios",
+            ownerName: "UHF",
+            title: "UHF",
+            frame: NSRect(x: 100, y: 100, width: 1200, height: 700),
+            isFullscreen: false
+        )
+        manager.attach(to: target)
+        XCTAssertEqual(events, ["attached", "frame"])
+    }
 }

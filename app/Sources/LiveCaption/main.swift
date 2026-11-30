@@ -1,5 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 import CoreGraphics
+import os
 import ServiceManagement
 
 // Source languages: (menu label, Nemotron prompt key; nil means auto-detect).
@@ -37,6 +39,7 @@ let targetLanguages: [(label: String, modelName: String)] = [
     ("Hindi", "Hindi"),
 ]
 
+@MainActor
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = CaptionOverlay()
     private let attachmentStore = AttachmentStore()
@@ -51,8 +54,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Translation pipeline (optional; loaded only when bilingual is on).
     private var translator: Translator?
     private var translatorTask: Task<Void, Never>?
-    // Tags translation requests; results from before a reset are dropped.
-    private var translationSession = 0
     // Test-feed runs also print finished captions, so they can be checked from outside.
     private let logCaptions = CommandLine.arguments.contains("--test-wav")
 
@@ -65,7 +66,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var attachableMenuWindows: [TrackedWindowInfo] = []
 
     private var settingsWindow: SettingsWindow?
-    private var everReceivedAudio = false
+    // Written on livecaption.audio (`onPCM`), read on main thread (`audioWatchdog` / `loadSpeech`).
+    private let everReceivedAudio = OSAllocatedUnfairLock(initialState: false)
     private var audioWatchdog: Timer?
     // Persisted settings.
     private var languageLabel = UserDefaults.standard.string(forKey: "language") ?? "Auto-detect"
@@ -84,11 +86,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Report the app's own Screen Recording state before anything prompts,
-        // so persistence across rebuilds can be verified from outside.
-        let granted = CGPreflightScreenCaptureAccess()
-        try? "screenRecordingGranted=\(granted)\n"
-            .write(toFile: "/tmp/livecaption_perm.txt", atomically: true, encoding: .utf8)
+        // Optional debug probe to verify Screen Recording persistence across rebuilds.
+        if CommandLine.arguments.contains("--log-perm") || logCaptions {
+            let granted = CGPreflightScreenCaptureAccess()
+            try? "screenRecordingGranted=\(granted)\n"
+                .write(toFile: "/tmp/livecaption_perm.txt", atomically: true, encoding: .utf8)
+        }
 
         modelsDirectory = Self.makeModelsDirectory()
         // Keep models with the app's data; the system may purge the Caches default.
@@ -102,12 +105,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupMenuBar()
 
         // Global shortcut: Cmd+Shift+C toggles captions anywhere.
-        HotKeyCenter.shared.register(keyCode: 8,
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_C),
                                      modifiers: HotKeyCenter.cmd | HotKeyCenter.shift) {
             [weak self] in self?.toggleCaptioning()
         }
         // Global shortcut: Cmd+Shift+L toggles click-through lock (useful to unlock & reposition).
-        HotKeyCenter.shared.register(keyCode: 37,
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_L),
                                      modifiers: HotKeyCenter.cmd | HotKeyCenter.shift) {
             [weak self] in self?.toggleLock()
         }
@@ -144,14 +147,14 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return directory
     }
 
-    @MainActor private func loadSpeech() async {
+    private func loadSpeech() async {
         do {
             try await speech.load { [weak self] fraction in
-                DispatchQueue.main.async {
+                Task { @MainActor [weak self] in
                     self?.showLoadingStatus("Preparing speech model", fraction)
                 }
             }
-            if captioning, !everReceivedAudio { overlay.setStatus("Listening…") }
+            if captioning, !everReceivedAudio.withLock({ $0 }) { overlay.setStatus("Listening…") }
         } catch {
             NSLog("speech load failed: \(error)")
             overlay.setStatus("Couldn’t load the speech model — check your connection and reopen")
@@ -262,13 +265,15 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func scheduleAutoClickThrough() {
         autoLockTimer?.invalidate()
         autoLockTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
-            guard let self, self.windowAttachment.isAttached,
-                  self.autoClickThroughWhenAttached,
-                  !self.temporarilyUnlocked,
-                  !self.windowAttachment.userInteracting
-            else { return }
-            self.attachedClickThroughActive = true
-            self.applyLockState()
+            MainActor.assumeIsolated {
+                guard let self, self.windowAttachment.isAttached,
+                      self.autoClickThroughWhenAttached,
+                      !self.temporarilyUnlocked,
+                      !self.windowAttachment.userInteracting
+                else { return }
+                self.attachedClickThroughActive = true
+                self.applyLockState()
+            }
         }
     }
 
@@ -299,7 +304,6 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Clear queued translations and ignore any still in flight.
     private func resetTranslationSession() {
-        translationSession += 1
         guard let translator else { return }
         Task { await translator.reset() }
     }
@@ -317,25 +321,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let translator = Translator(
             cacheDirectory: modelsDirectory.appendingPathComponent("hub", isDirectory: true)
         ) { [weak self] msg in
-            DispatchQueue.main.async {
+            Task { @MainActor [weak self] in
                 self?.overlay.handleTranslation(msg)
                 if self?.logCaptions == true, msg.isFinal { print("TGT \(msg.seq): \(msg.text)") }
             }
         }
         self.translator = translator
-        translatorTask = Task { [weak self] in
+        translatorTask = Task { @MainActor [weak self] in
             do {
-                try await translator.run { fraction in
-                    DispatchQueue.main.async {
+                try await translator.run { [weak self] fraction in
+                    Task { @MainActor [weak self] in
                         self?.showLoadingStatus("Preparing translation model", fraction)
                     }
                 }
             } catch is CancellationError {
             } catch {
                 NSLog("translator failed: \(error)")
-                await MainActor.run {
-                    self?.overlay.setStatus("Couldn’t load the translation model — check your connection and reopen")
-                }
+                self?.overlay.setStatus("Couldn’t load the translation model — check your connection and reopen")
             }
         }
     }
@@ -355,7 +357,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if on {
             guard ensureScreenPermission() else { return }  // stays off; shows guidance
             captioning = true
-            everReceivedAudio = false
+            everReceivedAudio.withLock { $0 = false }
             overlay.clear()
             overlay.setStatus("Starting engine…")
             overlay.show()
@@ -370,6 +372,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             capture?.stop()
             capture = nil
             audioWatchdog?.invalidate(); audioWatchdog = nil
+            speech.reset()
             resetTranslationSession()
             overlay.setVisibilitySuppressed(false)
             overlay.hide()
@@ -378,13 +381,19 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func makeCapture() -> AudioCapture {
-        AudioCapture(
+        let speechEngine = self.speech
+        let receivedFlag = self.everReceivedAudio
+        return AudioCapture(
             targetApp: currentAudioTarget(),
-            onPCM: { [weak self] pcm in
-                self?.everReceivedAudio = true
-                self?.speech.feed(pcm: pcm)
+            onPCM: { pcm in
+                receivedFlag.withLock { $0 = true }
+                speechEngine?.feed(pcm: pcm)
             },
-            onError: { [weak self] msg in self?.handleCaptureError(msg) }
+            onError: { [weak self] msg in
+                Task { @MainActor [weak self] in
+                    self?.handleCaptureError(msg)
+                }
+            }
         )
     }
 
@@ -413,14 +422,16 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         audioWatchdog?.invalidate()
         audioWatchdog = Timer.scheduledTimer(withTimeInterval: 4.0, repeats: true) {
             [weak self] _ in
-            guard let self, self.captioning else { return }
-            if self.everReceivedAudio {
-                self.audioWatchdog?.invalidate()
-                self.audioWatchdog = nil
-            } else if !CGPreflightScreenCaptureAccess() {
-                self.overlay.setStatus("Screen Recording permission needed — open Settings")
-            } else {
-                self.overlay.setStatus("No system audio yet — is something playing?")
+            MainActor.assumeIsolated {
+                guard let self, self.captioning else { return }
+                if self.everReceivedAudio.withLock({ $0 }) {
+                    self.audioWatchdog?.invalidate()
+                    self.audioWatchdog = nil
+                } else if !CGPreflightScreenCaptureAccess() {
+                    self.overlay.setStatus("Screen Recording permission needed — open Settings")
+                } else {
+                    self.overlay.setStatus("No system audio yet — is something playing?")
+                }
             }
         }
     }
@@ -769,9 +780,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 }
 
-let app = NSApplication.shared
-// .regular = normal app: Dock icon, Cmd+Tab, Cmd+Q, Force Quit all work.
-app.setActivationPolicy(.regular)
-let controller = AppController()
-app.delegate = controller
-app.run()
+MainActor.assumeIsolated {
+    let app = NSApplication.shared
+    // .regular = normal app: Dock icon, Cmd+Tab, Cmd+Q, Force Quit all work.
+    app.setActivationPolicy(.regular)
+    let controller = AppController()
+    app.delegate = controller
+    app.run()
+}

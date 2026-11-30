@@ -7,7 +7,7 @@ import Tokenizers
 
 /// A translation update. A provisional (isFinal=false) is later replaced by the
 /// committed translation of the same chunk.
-struct TranslationMessage {
+struct TranslationMessage: Sendable {
     let seq: Int
     let text: String
     let isFinal: Bool
@@ -35,6 +35,7 @@ actor Translator {
     private var lastFinalSeq = -1
     private var lastProvisionalAt = Date.distantPast
     private var generation = 0        // bumped on reset so in-flight results are dropped
+    private var waiter: CheckedContinuation<Void, Never>?
 
     init(cacheDirectory: URL, onMessage: @escaping @Sendable (TranslationMessage) -> Void) {
         self.cacheDirectory = cacheDirectory
@@ -53,21 +54,29 @@ actor Translator {
         _ = try await translate("warm up.", into: "French")
 
         while !Task.isCancelled {
-            guard let (job, isFinal) = nextJob() else {
-                try await Task.sleep(for: .milliseconds(30))
+            if let (job, isFinal) = nextJob() {
+                let started = generation
+                do {
+                    let output = try await translate(job.text, into: job.target)
+                    let supersededFinal = isFinal && (finals.last.map { $0.seq > job.seq } ?? false)
+                    if started == generation, !output.isEmpty,
+                       !supersededFinal,
+                       isFinal || job.seq > lastFinalSeq {
+                        onMessage(TranslationMessage(seq: job.seq, text: output, isFinal: isFinal))
+                    }
+                } catch {
+                    NSLog("translator: \(error)")
+                }
                 continue
             }
-            let started = generation
-            do {
-                let output = try await translate(job.text, into: job.target)
-                let supersededFinal = isFinal && (finals.last.map { $0.seq > job.seq } ?? false)
-                if started == generation, !output.isEmpty,
-                   !supersededFinal,
-                   isFinal || job.seq > lastFinalSeq {
-                    onMessage(TranslationMessage(seq: job.seq, text: output, isFinal: isFinal))
-                }
-            } catch {
-                NSLog("translator: \(error)")
+
+            if provisional != nil {
+                // Throttled provisional waiting for its interval: sleep briefly so a new final wakes quickly.
+                let remaining = max(0.01, Self.provisionalInterval - Date().timeIntervalSince(lastProvisionalAt))
+                try await Task.sleep(for: .seconds(min(remaining, 0.05)))
+            } else {
+                // Completely idle: park with zero timer wakeups until new work or cancellation arrives.
+                await waitForWork()
             }
         }
     }
@@ -84,6 +93,7 @@ actor Translator {
         } else {
             provisional = job
         }
+        wake()
     }
 
     func reset() {
@@ -91,6 +101,27 @@ actor Translator {
         provisional = nil
         lastFinalSeq = -1
         generation += 1
+        wake()
+    }
+
+    private func wake() {
+        let cont = waiter
+        waiter = nil
+        cont?.resume()
+    }
+
+    private func waitForWork() async {
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if Task.isCancelled || !finals.isEmpty || provisional != nil {
+                    cont.resume()
+                } else {
+                    waiter = cont
+                }
+            }
+        } onCancel: {
+            Task { await self.wake() }
+        }
     }
 
     private func nextJob() -> (Job, Bool)? {

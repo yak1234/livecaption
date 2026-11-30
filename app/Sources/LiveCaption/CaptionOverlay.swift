@@ -103,6 +103,7 @@ final class CaptionOverlay: NSObject, NSWindowDelegate {
     private var adjustingFrame = false        // guards panel auto-resize re-entrancy
     private var layoutScheduled = false
     private var expiryTimer: Timer?
+    private var spaceObserver: NSObjectProtocol?
     private var wantsVisible = false
     private var visibilitySuppressed = false
     private var isAttached = false
@@ -188,6 +189,15 @@ final class CaptionOverlay: NSObject, NSWindowDelegate {
         container.onDragEnded = { [weak self] frame in self?.onDragEnded?(frame) }
         container.onDragCancelled = { [weak self] in self?.onDragCancelled?() }
 
+        // Cancel any in-flight drag if the user switches Spaces / Mission Control mid-drag.
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.container.cancelDragIfNeeded()
+        }
+
         applyStyle()
         layoutStreams()
     }
@@ -206,6 +216,9 @@ final class CaptionOverlay: NSObject, NSWindowDelegate {
 
     deinit {
         expiryTimer?.invalidate()
+        if let spaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+        }
     }
 
     /// Suppresses visibility temporarily (e.g., when an attached window is minimized,
@@ -265,6 +278,10 @@ final class CaptionOverlay: NSObject, NSWindowDelegate {
 
     func windowDidEndLiveResize(_ notification: Notification) {
         onResizeEnded?(panel.frame)
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        container.cancelDragIfNeeded()
     }
 
     // MARK: - Layout
