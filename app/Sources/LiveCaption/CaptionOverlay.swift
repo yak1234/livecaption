@@ -1,12 +1,82 @@
 import AppKit
 
-/// Container view that forwards resize events so the overlay can re-lay-out its
-/// text-hugging pills (which size themselves to the text, not autoresizing).
+/// Container view that forwards resize events and handles direct dragging so
+/// `MagneticSnapManager` can apply magnetic center snapping and reliable
+/// drag-end detection without stealing focus from the video player.
 private final class OverlayContainer: NSView {
     var onLayout: (() -> Void)?
+    var onDragBegan: ((NSRect) -> Void)?
+    var onDragMoved: ((NSPoint, NSSize) -> NSPoint)?
+    var onDragEnded: ((NSRect) -> Void)?
+    var onDragCancelled: (() -> Void)?
+
+    var isLocked = false
+
+    private var dragStartMouse: NSPoint?
+    private var dragStartOrigin: NSPoint?
+    private var isDragging = false
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isLocked, bounds.contains(point) else { return nil }
+        return self
+    }
+
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         super.resizeSubviews(withOldSize: oldSize)
         onLayout?()
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !isLocked, let window else {
+            super.mouseDown(with: event)
+            return
+        }
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartOrigin = window.frame.origin
+        isDragging = false
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard !isLocked, let window, let startMouse = dragStartMouse, let startOrigin = dragStartOrigin else {
+            return
+        }
+        let now = NSEvent.mouseLocation
+        let dx = now.x - startMouse.x
+        let dy = now.y - startMouse.y
+
+        if !isDragging {
+            guard hypot(dx, dy) >= 3 else { return }
+            isDragging = true
+            onDragBegan?(window.frame)
+        }
+
+        let proposed = NSPoint(x: startOrigin.x + dx, y: startOrigin.y + dy)
+        let adjusted = onDragMoved?(proposed, window.frame.size) ?? proposed
+        window.setFrameOrigin(adjusted)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        defer {
+            dragStartMouse = nil
+            dragStartOrigin = nil
+            isDragging = false
+        }
+        guard isDragging, let window else { return }
+        onDragEnded?(window.frame)
+    }
+
+    func cancelDragIfNeeded() {
+        guard isDragging else {
+            dragStartMouse = nil
+            dragStartOrigin = nil
+            return
+        }
+        dragStartMouse = nil
+        dragStartOrigin = nil
+        isDragging = false
+        onDragCancelled?()
     }
 }
 
@@ -14,7 +84,7 @@ private final class OverlayContainer: NSView {
 /// line is centered text inside a rounded, translucent pill that hugs the text
 /// width (rolling, fit-to-latest). In bilingual mode a dimmer translation pill
 /// sits below the source pill, clearly separated.
-final class CaptionOverlay {
+final class CaptionOverlay: NSObject, NSWindowDelegate {
     private let panel: NSPanel
     private let container: OverlayContainer
     private let sourcePill = CaptionOverlay.makePill()
@@ -30,16 +100,26 @@ final class CaptionOverlay {
     private let gap: CGFloat = 8
 
     private var statusText: String?
-    private var displaySeq = -1               // the chunk currently shown (bilingual)
     private var adjustingFrame = false        // guards panel auto-resize re-entrancy
-    // Matched-pair buffers: a pair is shown only when both halves arrive.
-    private var srcBySeq: [Int: String] = [:]
-    private var transBySeq: [Int: String] = [:]
-    private var alignBySeq: [Int: [[Int]]] = [:]
-    private var currentAlign: [[Int]] = []    // links for the shown pair (for hover)
+    private var layoutScheduled = false
+    private var expiryTimer: Timer?
+    private var wantsVisible = false
+    private var visibilitySuppressed = false
+    private var isAttached = false
+    private var savedFreeFrame: NSRect?
     private var bilingual: Bool = UserDefaults.standard.bool(forKey: "bilingual")
     private var fontSize: CGFloat = UserDefaults.standard.object(forKey: "fontSize") as? CGFloat ?? 26
     private var style: String = UserDefaults.standard.string(forKey: "captionStyle") ?? "Netflix"
+
+    // Callbacks for window attachment & magnetic snapping.
+    var onDragBegan: ((NSRect) -> Void)?
+    var onDragMoved: ((NSPoint, NSSize) -> NSPoint)?
+    var onDragEnded: ((NSRect) -> Void)?
+    var onDragCancelled: (() -> Void)?
+    var onResizeBegan: (() -> Void)?
+    var onResizeEnded: ((NSRect) -> Void)?
+
+    var frame: NSRect { panel.frame }
 
     private static func makePill() -> NSView {
         let v = NSView()
@@ -49,7 +129,7 @@ final class CaptionOverlay {
         return v
     }
 
-    init() {
+    override init() {
         let screen = NSScreen.main?.frame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let width = screen.width * 0.7
         let height: CGFloat = 130
@@ -72,9 +152,10 @@ final class CaptionOverlay {
         panel.backgroundColor = .clear
         panel.isOpaque = false
         panel.hasShadow = false
-        panel.isMovableByWindowBackground = true
+        // Dragging is handled directly by OverlayContainer for magnetic snapping.
+        panel.isMovableByWindowBackground = false
         panel.minSize = NSSize(width: 360, height: 80)
-        panel.maxSize = NSSize(width: screen.width, height: 420)
+        panel.maxSize = NSSize(width: 6000, height: 420)
         panel.setFrameAutosaveName("CaptionOverlayFrame")
 
         container = OverlayContainer(frame: NSRect(origin: .zero, size: rect.size))
@@ -88,6 +169,8 @@ final class CaptionOverlay {
         translation.committedAlpha = 0.9
         translation.pendingAlpha = 0.55
 
+        super.init()
+
         sourcePill.addSubview(source.label)
         translationPill.addSubview(translation.label)
         container.addSubview(sourcePill)
@@ -95,13 +178,94 @@ final class CaptionOverlay {
         translationPill.isHidden = !bilingual
 
         panel.contentView = container
+        panel.delegate = self
+
         container.onLayout = { [weak self] in self?.layoutStreams() }
+        container.onDragBegan = { [weak self] frame in self?.onDragBegan?(frame) }
+        container.onDragMoved = { [weak self] origin, size in
+            self?.onDragMoved?(origin, size) ?? origin
+        }
+        container.onDragEnded = { [weak self] frame in self?.onDragEnded?(frame) }
+        container.onDragCancelled = { [weak self] in self?.onDragCancelled?() }
+
         applyStyle()
         layoutStreams()
     }
 
-    func show() { panel.orderFrontRegardless() }
-    func hide() { panel.orderOut(nil) }
+    func show() {
+        wantsVisible = true
+        applyVisibility()
+    }
+
+    func hide() {
+        wantsVisible = false
+        stopExpiryTimer()
+        container.cancelDragIfNeeded()
+        applyVisibility()
+    }
+
+    deinit {
+        expiryTimer?.invalidate()
+    }
+
+    /// Suppresses visibility temporarily (e.g., when an attached window is minimized,
+    /// hidden, on another Space, or occluded by another window) without turning off captions.
+    func setVisibilitySuppressed(_ suppressed: Bool) {
+        guard suppressed != visibilitySuppressed else { return }
+        visibilitySuppressed = suppressed
+        applyVisibility()
+    }
+
+    private func applyVisibility() {
+        let shouldShow = wantsVisible && !visibilitySuppressed
+        if shouldShow {
+            panel.orderFrontRegardless()
+        } else if panel.isVisible {
+            panel.orderOut(nil)
+        }
+    }
+
+    // MARK: - Window Attachment Support
+
+    /// Switches between attached-to-window mode and free-floating mode, preserving the
+    /// user's free-floating autosave frame when attached.
+    func setAttached(_ attached: Bool, restoreFreeFrame: Bool = false) {
+        guard attached != isAttached else { return }
+        isAttached = attached
+        if attached {
+            savedFreeFrame = panel.frame
+            panel.setFrameAutosaveName("")
+            panel.minSize = NSSize(width: 200, height: 64)
+        } else {
+            panel.minSize = NSSize(width: 360, height: 80)
+            panel.setFrameAutosaveName("CaptionOverlayFrame")
+            visibilitySuppressed = false
+            if restoreFreeFrame, let free = savedFreeFrame {
+                applyProgrammaticFrame(free)
+            }
+            savedFreeFrame = nil
+            applyVisibility()
+        }
+    }
+
+    /// Moves and resizes the caption panel programmatically to follow an attached window.
+    func applyProgrammaticFrame(_ frame: NSRect) {
+        guard !adjustingFrame else { return }
+        adjustingFrame = true
+        panel.setFrame(frame, display: true)
+        adjustingFrame = false
+        layoutStreams()
+    }
+
+    // MARK: - NSWindowDelegate
+
+    func windowWillStartLiveResize(_ notification: Notification) {
+        onResizeBegan?()
+    }
+
+    func windowDidEndLiveResize(_ notification: Notification) {
+        onResizeEnded?(panel.frame)
+    }
 
     // MARK: - Layout
 
@@ -124,6 +288,7 @@ final class CaptionOverlay {
             let size = NSSize(width: min(ceil(b.width) + 2, maxWidth), height: ceil(b.height))
             source.label.frame = NSRect(x: hPad, y: vPad, width: size.width, height: size.height)
             placePill(sourcePill, textSize: size, centerY: avail.midY)
+            sourcePill.isHidden = false
             translationPill.isHidden = true
             return
         }
@@ -132,10 +297,17 @@ final class CaptionOverlay {
         var transSize = NSSize.zero
         if bilingual { transSize = translation.render(maxWidth: maxWidth) }
 
-        let srcPillH = srcSize.height + vPad * 2
+        let hasSrc = srcSize.width > 0
         let hasTrans = bilingual && transSize.width > 0
+        guard hasSrc || hasTrans else {
+            sourcePill.isHidden = true
+            translationPill.isHidden = true
+            return
+        }
+
+        let srcPillH = hasSrc ? srcSize.height + vPad * 2 : 0
         let transPillH = hasTrans ? transSize.height + vPad * 2 : 0
-        let g = hasTrans ? gap : 0
+        let g = (hasSrc && hasTrans) ? gap : 0
         let totalH = srcPillH + g + transPillH
 
         // Grow/shrink the panel to fit the content so nothing is ever clipped.
@@ -144,9 +316,13 @@ final class CaptionOverlay {
         let top = area.midY + totalH / 2
 
         // Source pill (top).
-        source.label.frame = NSRect(x: hPad, y: vPad, width: srcSize.width, height: srcSize.height)
-        placePill(sourcePill, textSize: srcSize, topY: top)
-        sourcePill.isHidden = false
+        if hasSrc {
+            source.label.frame = NSRect(x: hPad, y: vPad, width: srcSize.width, height: srcSize.height)
+            placePill(sourcePill, textSize: srcSize, topY: top)
+            sourcePill.isHidden = false
+        } else {
+            sourcePill.isHidden = true
+        }
 
         // Translation pill (below the source pill).
         if hasTrans {
@@ -226,15 +402,13 @@ final class CaptionOverlay {
         bilingual = on
         translationPill.isHidden = !on
         if !on { translation.clear() }
-        srcBySeq.removeAll(); transBySeq.removeAll(); alignBySeq.removeAll()
-        currentAlign = []
-        displaySeq = -1
         layoutStreams()   // panel auto-fits to the new content height
     }
 
     func setLocked(_ locked: Bool) {
+        if locked { container.cancelDragIfNeeded() }
+        container.isLocked = locked
         panel.ignoresMouseEvents = locked
-        panel.isMovableByWindowBackground = !locked
     }
 
     func setFontSize(_ size: CGFloat) {
@@ -252,11 +426,9 @@ final class CaptionOverlay {
     // MARK: - Content
 
     func clear() {
+        stopExpiryTimer()
         source.clear()
         translation.clear()
-        srcBySeq.removeAll(); transBySeq.removeAll(); alignBySeq.removeAll()
-        currentAlign = []
-        displaySeq = -1
         layoutStreams()
     }
 
@@ -265,45 +437,81 @@ final class CaptionOverlay {
         layoutStreams()
     }
 
-    /// Source from the ASR sidecar. Monolingual: a rolling word stream.
-    /// Bilingual: buffer the committed chunk by seq and show it once its
-    /// translation also arrives (matched pair).
+    /// Source from the ASR engine: recent finalized chunk plus live incoming words.
     func handle(_ msg: CaptionMessage) {
-        if bilingual {
-            guard msg.type == "final" else { return }   // matched-pair uses chunks only
-            srcBySeq[msg.seq ?? 0] = msg.text ?? ""
-            tryShowPair()
+        switch msg.type {
+        case "caption":
+            let text = msg.pending ?? ""
+            if !text.isEmpty { statusText = nil }
+            source.setPending(text, seq: msg.seq)
+        case "final":
+            let text = msg.text ?? ""
+            if !text.isEmpty { statusText = nil }
+            source.appendFinal(text, seq: msg.seq)
+        default:
+            return
+        }
+        source.pruneExpired()
+        if let minSeq = source.oldestSeq {
+            translation.syncMinimumSeq(minSeq)
+        }
+        ensureExpiryTimer()
+        scheduleLayout()
+    }
+
+    /// Translation from the MLX translator: provisional text fills the live
+    /// tail until the final translation of that chunk replaces it.
+    func handleTranslation(_ msg: TranslationMessage) {
+        guard bilingual else { return }
+        if msg.isFinal {
+            translation.appendFinal(msg.text, seq: msg.seq)
         } else {
-            switch msg.type {
-            case "caption": source.setPending(msg.pending ?? "")
-            case "final":   source.appendFinal(msg.text ?? "")
-            default:        return
-            }
+            translation.setPending(msg.text, seq: msg.seq)
+        }
+        translation.pruneExpired()
+        if let minSeq = source.oldestSeq {
+            translation.syncMinimumSeq(minSeq)
+        }
+        ensureExpiryTimer()
+        scheduleLayout()
+    }
+
+    private func ensureExpiryTimer() {
+        guard expiryTimer == nil, !source.isEmpty || !translation.isEmpty else { return }
+        let timer = Timer(timeInterval: 0.5, repeats: true) { [weak self] _ in
+            self?.tickExpiry()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        expiryTimer = timer
+    }
+
+    private func stopExpiryTimer() {
+        expiryTimer?.invalidate()
+        expiryTimer = nil
+    }
+
+    private func tickExpiry() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let srcChanged = source.pruneExpired(now: now)
+        var transChanged = translation.pruneExpired(now: now)
+        if let minSeq = source.oldestSeq {
+            transChanged = translation.syncMinimumSeq(minSeq) || transChanged
+        }
+        if source.isEmpty && translation.isEmpty {
+            stopExpiryTimer()
+        }
+        if srcChanged || transChanged {
             layoutStreams()
         }
     }
 
-    /// Translation from the translation sidecar (committed chunks, with links).
-    func handleTranslation(_ msg: TranslationMessage) {
-        guard bilingual, msg.type == "translation", msg.isFinal == true else { return }
-        let seq = msg.seq ?? 0
-        transBySeq[seq] = msg.text ?? ""
-        alignBySeq[seq] = msg.align ?? []
-        tryShowPair()
-    }
-
-    /// Advance to the newest chunk for which both source and translation exist.
-    private func tryShowPair() {
-        let ready = srcBySeq.keys.filter { transBySeq[$0] != nil }
-        guard let seq = ready.max(), seq > displaySeq else { return }
-        displaySeq = seq
-        currentAlign = alignBySeq[seq] ?? []
-        source.setSentence(srcBySeq[seq] ?? "", committed: true)
-        translation.setSentence(transBySeq[seq] ?? "", committed: true)
-        // Bound memory: keep only recent seqs.
-        for k in srcBySeq.keys where k < seq - 2 { srcBySeq[k] = nil }
-        for k in transBySeq.keys where k < seq - 2 { transBySeq[k] = nil }
-        for k in alignBySeq.keys where k < seq - 2 { alignBySeq[k] = nil }
-        layoutStreams()
+    /// Coalesce bursts of updates into one layout per main-queue pass.
+    private func scheduleLayout() {
+        guard !layoutScheduled else { return }
+        layoutScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            self?.layoutScheduled = false
+            self?.layoutStreams()
+        }
     }
 }

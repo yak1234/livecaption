@@ -2,78 +2,86 @@ import AppKit
 import CoreGraphics
 import ServiceManagement
 
-/// The project directory (sidecar.py, pyproject.toml, .venv, models/) lives
-/// next to the .app bundle. Derived, not hardcoded.
-func resolveProjectDir() -> String {
-    Bundle.main.bundleURL.deletingLastPathComponent().path
-}
-
-// ASR backends: (menu label, sidecar --backend id, venv python relative to project).
-// Each backend has its own venv since their deps conflict (torch vs mlx).
-let backends: [(label: String, id: String, venv: String)] = [
-    ("Nemotron (fast, punctuation)", "nemotron-mlx", "experiments/mlx/.venv/bin/python"),
-    ("Qwen (52 languages)", "qwen", ".venv/bin/python"),
+// Source languages: (menu label, Nemotron prompt key; nil means auto-detect).
+let languages: [(label: String, nemotron: String?)] = [
+    ("Auto-detect", nil),
+    ("English", "en-US"),
+    ("French", "fr-FR"),
+    ("Spanish", "es-ES"),
+    ("German", "de-DE"),
+    ("Italian", "it-IT"),
+    ("Portuguese", "pt-BR"),
+    ("Dutch", "nl-NL"),
+    ("Russian", "ru-RU"),
+    ("Arabic", "ar-AR"),
+    ("Chinese", "zh-CN"),
+    ("Japanese", "ja-JP"),
+    ("Korean", "ko-KR"),
+    ("Hindi", "hi-IN"),
+    ("Turkish", "tr-TR"),
 ]
 
-// (label, Qwen code [nil=auto], Nemotron prompt key). Codes differ per backend.
-let languages: [(label: String, qwen: String?, nemotron: String)] = [
-    ("Auto-detect", nil, "auto"),
-    ("English", "English", "en-US"),
-    ("French", "French", "fr-FR"),
-    ("Spanish", "Spanish", "es-ES"),
-    ("German", "German", "de-DE"),
-    ("Italian", "Italian", "it-IT"),
-    ("Portuguese", "Portuguese", "pt-BR"),
-    ("Dutch", "Dutch", "nl-NL"),
-    ("Russian", "Russian", "ru-RU"),
-    ("Arabic", "Arabic", "ar-AR"),
-    ("Chinese", "Chinese", "zh-CN"),
-    ("Japanese", "Japanese", "ja-JP"),
-    ("Korean", "Korean", "ko-KR"),
-    ("Hindi", "Hindi", "hi-IN"),
-    ("Turkish", "Turkish", "tr-TR"),
+// Translation target languages: (menu label, language name for the Hy-MT2 prompt).
+let targetLanguages: [(label: String, modelName: String)] = [
+    ("English", "English"),
+    ("Spanish", "Spanish"),
+    ("French", "French"),
+    ("German", "German"),
+    ("Italian", "Italian"),
+    ("Portuguese", "Portuguese"),
+    ("Chinese (Simplified)", "Chinese"),
+    ("Japanese", "Japanese"),
+    ("Korean", "Korean"),
+    ("Russian", "Russian"),
+    ("Arabic", "Arabic"),
+    ("Hindi", "Hindi"),
 ]
 
-// Translation target languages: (menu label, FLORES-200 code for NLLB). Keep in
-// sync with langmap.py TARGET_CHOICES.
-let targetLanguages: [(label: String, flores: String)] = [
-    ("English", "eng_Latn"),
-    ("Spanish", "spa_Latn"),
-    ("French", "fra_Latn"),
-    ("German", "deu_Latn"),
-    ("Italian", "ita_Latn"),
-    ("Portuguese", "por_Latn"),
-    ("Chinese (Simplified)", "zho_Hans"),
-    ("Japanese", "jpn_Jpan"),
-    ("Korean", "kor_Hang"),
-    ("Russian", "rus_Cyrl"),
-    ("Arabic", "arb_Arab"),
-    ("Hindi", "hin_Deva"),
-]
-
-final class AppController: NSObject, NSApplicationDelegate {
+final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = CaptionOverlay()
-    private var client: SidecarClient<CaptionMessage>!
+    private let attachmentStore = AttachmentStore()
+    private lazy var windowAttachment = WindowAttachmentManager(store: attachmentStore)
+    private lazy var snapManager = MagneticSnapManager(attachmentManager: windowAttachment)
+    private var speech: SpeechEngine!
     private var capture: AudioCapture?
-    private var sidecar: Process?
     private var statusItem: NSStatusItem!
+    private let statusMenu = NSMenu()
+    private var modelsDirectory: URL!
 
-    // Translation pipeline (optional; spawned only when bilingual is on).
-    private var translatorSidecar: Process?
-    private var translatorClient: SidecarClient<TranslationMessage>?
+    // Translation pipeline (optional; loaded only when bilingual is on).
+    private var translator: Translator?
+    private var translatorTask: Task<Void, Never>?
+    // Tags translation requests; results from before a reset are dropped.
+    private var translationSession = 0
+    // Test-feed runs also print finished captions, so they can be checked from outside.
+    private let logCaptions = CommandLine.arguments.contains("--test-wav")
 
     private var captioning = false
-    private var locked = false
+    private var manualLocked = false
+    private var attachedClickThroughActive = false
+    private var temporarilyUnlocked = false
+    private var autoLockTimer: Timer?
+    private var dragTriggeredAttachmentChange = false
+    private var attachableMenuWindows: [TrackedWindowInfo] = []
+
     private var settingsWindow: SettingsWindow?
     private var everReceivedAudio = false
     private var audioWatchdog: Timer?
-    // Persisted settings. Backend defaults to Nemotron (first entry).
-    private var backendLabel = UserDefaults.standard.string(forKey: "backend") ?? backends[0].label
+    // Persisted settings.
     private var languageLabel = UserDefaults.standard.string(forKey: "language") ?? "Auto-detect"
     private var fontSize = UserDefaults.standard.object(forKey: "fontSize") as? Double ?? 26
     private var captionStyle = UserDefaults.standard.string(forKey: "captionStyle") ?? "Netflix"
     private var bilingual = UserDefaults.standard.bool(forKey: "bilingual")
     private var targetLabel = UserDefaults.standard.string(forKey: "targetLanguage") ?? "English"
+    private var autoAttach = UserDefaults.standard.object(forKey: "autoAttach") as? Bool ?? true
+    private var autoClickThroughWhenAttached =
+        UserDefaults.standard.object(forKey: "autoClickThroughWhenAttached") as? Bool ?? true
+    private var isolateAttachedAudio =
+        UserDefaults.standard.object(forKey: "isolateAttachedAudio") as? Bool ?? true
+
+    private var effectiveLocked: Bool {
+        windowAttachment.isAttached ? (manualLocked || attachedClickThroughActive) : manualLocked
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Report the app's own Screen Recording state before anything prompts,
@@ -82,20 +90,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         try? "screenRecordingGranted=\(granted)\n"
             .write(toFile: "/tmp/livecaption_perm.txt", atomically: true, encoding: .utf8)
 
-        spawnSidecar()
+        modelsDirectory = Self.makeModelsDirectory()
+        // Keep models with the app's data; the system may purge the Caches default.
+        setenv("QWEN3_CACHE_DIR", modelsDirectory.path, 1)
 
-        client = SidecarClient<CaptionMessage> { [weak self] msg in
-            self?.onASRMessage(msg)
-        }
+        speech = SpeechEngine(language: sourceLanguage()) { [weak self] in self?.onSpeech($0) }
         overlay.setBilingual(bilingual)
-        if bilingual { startTranslator() }
-        client.onState = { [weak self] up in
-            // Only reflect engine state while actually captioning, so it doesn't
-            // clobber a permission/no-audio message.
-            guard let self, self.captioning, !self.everReceivedAudio else { return }
-            self.overlay.setStatus(up ? "Listening…" : "Starting engine…")
-        }
-        client.start()
+        setupWindowAttachment()
 
         setupMainMenu()
         setupMenuBar()
@@ -105,13 +106,27 @@ final class AppController: NSObject, NSApplicationDelegate {
                                      modifiers: HotKeyCenter.cmd | HotKeyCenter.shift) {
             [weak self] in self?.toggleCaptioning()
         }
+        // Global shortcut: Cmd+Shift+L toggles click-through lock (useful to unlock & reposition).
+        HotKeyCenter.shared.register(keyCode: 37,
+                                     modifiers: HotKeyCenter.cmd | HotKeyCenter.shift) {
+            [weak self] in self?.toggleLock()
+        }
 
-        // Test-only path: feed a WAV instead of capturing system audio.
-        if let i = CommandLine.arguments.firstIndex(of: "--test-wav"),
-           i + 1 < CommandLine.arguments.count {
+        let testWav = CommandLine.arguments.firstIndex(of: "--test-wav").flatMap {
+            $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil
+        }
+
+        Task { @MainActor in
+            await loadSpeech()
+            if self.bilingual { self.startTranslator() }
+            // Test-only path: feed a WAV instead of capturing system audio.
+            if let testWav { self.startTestFeed(path: testWav) }
+        }
+
+        if testWav != nil {
             overlay.show()
-            startTestFeed(path: CommandLine.arguments[i + 1])
             captioning = true
+            windowAttachment.start()
             refreshMenu()
             return
         }
@@ -122,76 +137,213 @@ final class AppController: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--settings") { openSettings() }
     }
 
+    private static func makeModelsDirectory() -> URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let directory = support.appendingPathComponent("LiveCaption/Models", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory
+    }
+
+    @MainActor private func loadSpeech() async {
+        do {
+            try await speech.load { [weak self] fraction in
+                DispatchQueue.main.async {
+                    self?.showLoadingStatus("Preparing speech model", fraction)
+                }
+            }
+            if captioning, !everReceivedAudio { overlay.setStatus("Listening…") }
+        } catch {
+            NSLog("speech load failed: \(error)")
+            overlay.setStatus("Couldn’t load the speech model — check your connection and reopen")
+            overlay.show()
+        }
+    }
+
+    private func showLoadingStatus(_ label: String, _ fraction: Double) {
+        guard captioning, fraction < 1 else { return }
+        overlay.setStatus("\(label)… \(Int(fraction * 100))%")
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        windowAttachment.stop()
+        autoLockTimer?.invalidate()
         capture?.stop()
-        sidecar?.terminate()
-        translatorSidecar?.terminate()
+        translatorTask?.cancel()
+    }
+
+    // MARK: - Window attachment
+
+    private func setupWindowAttachment() {
+        windowAttachment.autoAttachEnabled = autoAttach
+        windowAttachment.captionHeightProvider = { [weak self] in
+            self?.overlay.frame.height ?? 120
+        }
+        windowAttachment.onFrameUpdate = { [weak self] frame, visible in
+            guard let self else { return }
+            self.overlay.applyProgrammaticFrame(frame)
+            self.overlay.setVisibilitySuppressed(!visible)
+        }
+        windowAttachment.onAttachmentChanged = { [weak self] target in
+            self?.handleAttachmentChanged(target)
+        }
+        windowAttachment.onTargetAppActivated = { [weak self] _ in
+            guard let self, self.autoClickThroughWhenAttached,
+                  self.temporarilyUnlocked, !self.windowAttachment.userInteracting
+            else { return }
+            self.temporarilyUnlocked = false
+            self.attachedClickThroughActive = true
+            self.applyLockState()
+        }
+
+        overlay.onDragBegan = { [weak self] frame in
+            guard let self else { return }
+            self.autoLockTimer?.invalidate()
+            self.autoLockTimer = nil
+            self.snapManager.dragBegan(panelFrame: frame)
+        }
+        overlay.onDragMoved = { [weak self] proposedOrigin, panelSize in
+            self?.snapManager.dragMoved(proposedOrigin: proposedOrigin, panelSize: panelSize)
+                ?? proposedOrigin
+        }
+        overlay.onDragEnded = { [weak self] finalFrame in
+            guard let self else { return }
+            self.dragTriggeredAttachmentChange = true
+            self.snapManager.dragEnded(finalFrame: finalFrame)
+            self.dragTriggeredAttachmentChange = false
+            if self.windowAttachment.isAttached, self.autoClickThroughWhenAttached {
+                self.temporarilyUnlocked = false
+                self.scheduleAutoClickThrough()
+            }
+        }
+        overlay.onDragCancelled = { [weak self] in
+            self?.snapManager.dragCancelled()
+        }
+        overlay.onResizeBegan = { [weak self] in
+            guard let self else { return }
+            self.autoLockTimer?.invalidate()
+            self.autoLockTimer = nil
+            self.snapManager.resizeBegan()
+        }
+        overlay.onResizeEnded = { [weak self] finalFrame in
+            guard let self else { return }
+            self.snapManager.resizeEnded(finalFrame: finalFrame)
+            if self.windowAttachment.isAttached, self.autoClickThroughWhenAttached {
+                self.temporarilyUnlocked = false
+                self.scheduleAutoClickThrough()
+            }
+        }
+    }
+
+    private func handleAttachmentChanged(_ target: TrackedWindowInfo?) {
+        autoLockTimer?.invalidate()
+        autoLockTimer = nil
+
+        if let target {
+            NSLog("LiveCaption: attached to \(target.displayName) (\(target.appKey))")
+            overlay.setAttached(true)
+            if autoClickThroughWhenAttached && !dragTriggeredAttachmentChange && !temporarilyUnlocked {
+                attachedClickThroughActive = true
+            }
+            applyLockState()
+            capture?.setTargetApp(currentAudioTarget())
+        } else {
+            NSLog("LiveCaption: detached from window")
+            attachedClickThroughActive = false
+            temporarilyUnlocked = false
+            overlay.setAttached(false, restoreFreeFrame: !dragTriggeredAttachmentChange)
+            applyLockState()
+            capture?.setTargetApp(nil)
+        }
+
+        settingsWindow?.updateSavedAppsCount(attachmentStore.count)
+        refreshMenu()
+    }
+
+    private func scheduleAutoClickThrough() {
+        autoLockTimer?.invalidate()
+        autoLockTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in
+            guard let self, self.windowAttachment.isAttached,
+                  self.autoClickThroughWhenAttached,
+                  !self.temporarilyUnlocked,
+                  !self.windowAttachment.userInteracting
+            else { return }
+            self.attachedClickThroughActive = true
+            self.applyLockState()
+        }
+    }
+
+    private func applyLockState() {
+        overlay.setLocked(effectiveLocked)
+        refreshMenu()
+    }
+
+    private func currentAudioTarget() -> AudioTargetApp? {
+        guard isolateAttachedAudio, let win = windowAttachment.attachedWindow else { return nil }
+        return AudioTargetApp(pid: win.ownerPID, bundleIdentifier: win.bundleIdentifier)
     }
 
     // MARK: - Translation relay
 
-    /// ASR message: render it, and (if bilingual) forward the source text to the
-    /// translator.
-    private func onASRMessage(_ msg: CaptionMessage) {
+    /// Speech update: render it, and (if bilingual) forward it to the translator.
+    /// In-progress text is translated provisionally so captions keep up with speech;
+    /// the final chunk then replaces it with a settled translation.
+    private func onSpeech(_ msg: CaptionMessage) {
         overlay.handle(msg)
-        // Matched-pair mode: only completed chunks are translated, so the source
-        // chunk and its translation can be shown together (paired by seq).
-        guard bilingual, msg.type == "final" else { return }
-        sendSource(msg.text ?? "", seq: msg.seq ?? 0, final: true)
+        if logCaptions, msg.type == "final" { print("SRC \(msg.seq): \(msg.text ?? "")") }
+        guard bilingual, let translator else { return }
+        let isFinal = msg.type == "final"
+        guard let text = isFinal ? msg.text : msg.pending, !text.isEmpty else { return }
+        let target = targetModelName()
+        Task { await translator.submit(seq: msg.seq, text: text, isFinal: isFinal, target: target) }
     }
 
-    private func sendSource(_ text: String, seq: Int, final: Bool) {
-        guard let c = translatorClient, !text.isEmpty else { return }
-        let obj: [String: Any] = [
-            "type": "source", "seq": seq, "text": text, "final": final,
-            "lang": sourceLangTag(), "tgt": targetFlores(),
-        ]
-        if let d = try? JSONSerialization.data(withJSONObject: obj),
-           let s = String(data: d, encoding: .utf8) {
-            c.sendLine(s)
-        }
+    /// Clear queued translations and ignore any still in flight.
+    private func resetTranslationSession() {
+        translationSession += 1
+        guard let translator else { return }
+        Task { await translator.reset() }
     }
 
-    private func sourceLangTag() -> String {
-        languages.first { $0.label == languageLabel }?.nemotron ?? "auto"
+    private func sourceLanguage() -> String? {
+        languages.first { $0.label == languageLabel }?.nemotron
     }
 
-    private func targetFlores() -> String {
-        targetLanguages.first { $0.label == targetLabel }?.flores ?? "eng_Latn"
+    private func targetModelName() -> String {
+        targetLanguages.first { $0.label == targetLabel }?.modelName ?? "English"
     }
 
     private func startTranslator() {
-        spawnTranslatorSidecar()
-        if translatorClient == nil {
-            let c = SidecarClient<TranslationMessage>(port: 8767) { [weak self] msg in
+        guard translator == nil else { return }
+        let translator = Translator(
+            cacheDirectory: modelsDirectory.appendingPathComponent("hub", isDirectory: true)
+        ) { [weak self] msg in
+            DispatchQueue.main.async {
                 self?.overlay.handleTranslation(msg)
+                if self?.logCaptions == true, msg.isFinal { print("TGT \(msg.seq): \(msg.text)") }
             }
-            translatorClient = c
-            c.start()
+        }
+        self.translator = translator
+        translatorTask = Task { [weak self] in
+            do {
+                try await translator.run { fraction in
+                    DispatchQueue.main.async {
+                        self?.showLoadingStatus("Preparing translation model", fraction)
+                    }
+                }
+            } catch is CancellationError {
+            } catch {
+                NSLog("translator failed: \(error)")
+                await MainActor.run {
+                    self?.overlay.setStatus("Couldn’t load the translation model — check your connection and reopen")
+                }
+            }
         }
     }
 
     private func stopTranslator() {
-        translatorClient?.stop()
-        translatorClient = nil
-        translatorSidecar?.terminate()
-        translatorSidecar = nil
-    }
-
-    private func spawnTranslatorSidecar() {
-        guard translatorSidecar == nil else { return }
-        let proj = resolveProjectDir()
-        let py = "\(proj)/.venv/bin/python"   // torch venv (NLLB lives here)
-        guard FileManager.default.isExecutableFile(atPath: py) else {
-            NSLog("translator: venv missing at \(py)")
-            return
-        }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: py)
-        p.arguments = ["translate_sidecar.py", "--port", "8767"]
-        p.currentDirectoryURL = URL(fileURLWithPath: proj)
-        do { try p.run(); translatorSidecar = p }
-        catch { NSLog("translator spawn failed: \(error)") }
+        translatorTask?.cancel()
+        translatorTask = nil
+        translator = nil
     }
 
     // MARK: - Captioning
@@ -207,15 +359,19 @@ final class AppController: NSObject, NSApplicationDelegate {
             overlay.clear()
             overlay.setStatus("Starting engine…")
             overlay.show()
+            windowAttachment.start()
             capture = makeCapture()
             capture?.start()
             startAudioWatchdog()
         } else {
             captioning = false
+            windowAttachment.stop()
+            autoLockTimer?.invalidate(); autoLockTimer = nil
             capture?.stop()
             capture = nil
             audioWatchdog?.invalidate(); audioWatchdog = nil
-            translatorClient?.sendLine("{\"type\":\"reset\"}")
+            resetTranslationSession()
+            overlay.setVisibilitySuppressed(false)
             overlay.hide()
         }
         refreshMenu()
@@ -223,9 +379,10 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func makeCapture() -> AudioCapture {
         AudioCapture(
+            targetApp: currentAudioTarget(),
             onPCM: { [weak self] pcm in
                 self?.everReceivedAudio = true
-                self?.client.send(pcm: pcm)
+                self?.speech.feed(pcm: pcm)
             },
             onError: { [weak self] msg in self?.handleCaptureError(msg) }
         )
@@ -288,56 +445,19 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func toggleLock() {
-        locked.toggle()
-        overlay.setLocked(locked)
-        refreshMenu()
-    }
-
-    // MARK: - Sidecar lifecycle
-
-    private func spawnSidecar() {
-        let proj = resolveProjectDir()
-        let be = backends.first { $0.label == backendLabel } ?? backends[0]
-        let py = "\(proj)/\(be.venv)"
-        guard FileManager.default.isExecutableFile(atPath: py) else {
-            NSLog("sidecar: venv missing at \(py)")
-            overlay.setStatus("Engine env missing for \(be.label)")
-            overlay.show()
-            return
-        }
-        // Nemotron is ~50x realtime, so transcribe far more often for a
-        // word-by-word live feel; Qwen re-transcribes a growing window, so ease off.
-        let (hop, interim) = be.id == "nemotron-mlx" ? ("0.2", "0.25") : ("0.5", "1.0")
-        var args = ["sidecar.py", "--backend", be.id, "--port", "8766",
-                    "--hop", hop, "--interim-every", interim]
-        if let lang = languages.first(where: { $0.label == languageLabel }) {
-            if be.id == "qwen" {
-                if let q = lang.qwen { args += ["--language", q] }  // omit for auto
-            } else {
-                args += ["--language", lang.nemotron]               // "auto", "fr-FR", ...
+        autoLockTimer?.invalidate()
+        autoLockTimer = nil
+        if effectiveLocked {
+            manualLocked = false
+            attachedClickThroughActive = false
+            if windowAttachment.isAttached {
+                temporarilyUnlocked = true
             }
+        } else {
+            manualLocked = true
+            temporarilyUnlocked = false
         }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: py)
-        p.arguments = args
-        p.currentDirectoryURL = URL(fileURLWithPath: proj)
-        do {
-            try p.run()
-            sidecar = p
-        } catch {
-            NSLog("sidecar spawn failed: \(error)")
-        }
-    }
-
-    private func restartSidecar() {
-        overlay.clear()
-        overlay.setStatus("Starting engine…")
-        sidecar?.terminate()
-        sidecar = nil
-        // Give the OS a moment to release the port, then respawn.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.spawnSidecar()
-        }
+        applyLockState()
     }
 
     // MARK: - Settings
@@ -345,35 +465,37 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func openSettings() {
         if settingsWindow == nil {
             let win = SettingsWindow(
-                backendLabels: backends.map { $0.label }, currentBackend: backendLabel,
                 languageLabels: languages.map { $0.label }, currentLanguage: languageLabel,
                 styleLabels: ["Netflix", "HUD", "Transparent"], currentStyle: captionStyle,
                 currentFont: CGFloat(fontSize),
                 bilingual: bilingual,
-                targetLabels: targetLanguages.map { $0.label }, currentTarget: targetLabel)
-            win.onBackend = { [weak self] in self?.setBackend($0) }
+                targetLabels: targetLanguages.map { $0.label }, currentTarget: targetLabel,
+                autoAttach: autoAttach,
+                autoClickThrough: autoClickThroughWhenAttached,
+                isolateAudio: isolateAttachedAudio,
+                savedAppsCount: attachmentStore.count)
             win.onLanguage = { [weak self] in self?.setLanguage($0) }
             win.onStyle = { [weak self] in self?.setStyle($0) }
             win.onFontSize = { [weak self] in self?.setFontSize($0) }
             win.onBilingual = { [weak self] in self?.setBilingual($0) }
             win.onTargetLanguage = { [weak self] in self?.setTargetLanguage($0) }
+            win.onAutoAttach = { [weak self] in self?.setAutoAttach($0) }
+            win.onAutoClickThrough = { [weak self] in self?.setAutoClickThrough($0) }
+            win.onIsolateAudio = { [weak self] in self?.setIsolateAttachedAudio($0) }
+            win.onForgetSavedApps = { [weak self] in self?.forgetSavedApps() }
             settingsWindow = win
         }
+        settingsWindow?.updateSavedAppsCount(attachmentStore.count)
         settingsWindow?.show()
-    }
-
-    private func setBackend(_ label: String) {
-        guard label != backendLabel else { return }
-        backendLabel = label
-        UserDefaults.standard.set(label, forKey: "backend")
-        restartSidecar()
     }
 
     private func setLanguage(_ label: String) {
         guard label != languageLabel else { return }
         languageLabel = label
         UserDefaults.standard.set(label, forKey: "language")
-        restartSidecar()
+        overlay.clear()
+        resetTranslationSession()
+        speech.setLanguage(sourceLanguage())
     }
 
     private func setStyle(_ label: String) {
@@ -403,7 +525,42 @@ final class AppController: NSObject, NSApplicationDelegate {
         // Target is sent per-message; clear stale text and reset the translator
         // buffers so the next source line translates into the new language.
         overlay.clearTranslation()
-        translatorClient?.sendLine("{\"type\":\"reset\"}")
+        resetTranslationSession()
+    }
+
+    private func setAutoAttach(_ on: Bool) {
+        autoAttach = on
+        UserDefaults.standard.set(on, forKey: "autoAttach")
+        windowAttachment.autoAttachEnabled = on
+    }
+
+    private func setAutoClickThrough(_ on: Bool) {
+        autoClickThroughWhenAttached = on
+        UserDefaults.standard.set(on, forKey: "autoClickThroughWhenAttached")
+        autoLockTimer?.invalidate()
+        autoLockTimer = nil
+        if windowAttachment.isAttached {
+            temporarilyUnlocked = false
+            attachedClickThroughActive = on
+            applyLockState()
+        }
+    }
+
+    private func setIsolateAttachedAudio(_ on: Bool) {
+        isolateAttachedAudio = on
+        UserDefaults.standard.set(on, forKey: "isolateAttachedAudio")
+        capture?.setTargetApp(currentAudioTarget())
+        settingsWindow?.updateIsolateAudio(on)
+        refreshMenu()
+    }
+
+    private func forgetSavedApps() {
+        attachmentStore.removeAll()
+        settingsWindow?.updateSavedAppsCount(0)
+        if windowAttachment.isAttached {
+            windowAttachment.detach(manual: false)
+        }
+        refreshMenu()
     }
 
     // MARK: - Menu bar
@@ -432,56 +589,151 @@ final class AppController: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "captions.bubble",
                                            accessibilityDescription: "LiveCaption")
+        statusMenu.delegate = self
+        statusItem.menu = statusMenu
         refreshMenu()
     }
 
+    func menuWillOpen(_ menu: NSMenu) {
+        guard menu === statusMenu else { return }
+        rebuildStatusMenu(includeLiveWindows: true)
+    }
+
     private func refreshMenu() {
-        let menu = NSMenu()
+        rebuildStatusMenu(includeLiveWindows: false)
+    }
+
+    private func rebuildStatusMenu(includeLiveWindows: Bool) {
+        statusMenu.removeAllItems()
+
         let toggle = NSMenuItem(
             title: captioning ? "Stop Captions" : "Start Captions",
             action: #selector(menuToggleCaptioning), keyEquivalent: "c")
         toggle.keyEquivalentModifierMask = [.command, .shift]
         toggle.target = self
-        menu.addItem(toggle)
+        statusMenu.addItem(toggle)
 
-        menu.addItem(.separator())
+        statusMenu.addItem(.separator())
+
+        // Window attachment section
+        if let attached = windowAttachment.attachedWindow {
+            let statusHeader = NSMenuItem(title: "Attached to \(attached.displayName)", action: nil, keyEquivalent: "")
+            statusHeader.isEnabled = false
+            statusMenu.addItem(statusHeader)
+
+            let detachItem = NSMenuItem(title: "Detach from \(attached.displayName)",
+                                        action: #selector(menuDetachWindow), keyEquivalent: "")
+            detachItem.target = self
+            statusMenu.addItem(detachItem)
+
+            let appAutoItem = NSMenuItem(title: "Auto-Attach to \(attached.displayName)",
+                                         action: #selector(menuToggleCurrentAppAutoAttach), keyEquivalent: "")
+            appAutoItem.state = (windowAttachment.attachedPlacement?.autoAttach ?? false) ? .on : .off
+            appAutoItem.target = self
+            statusMenu.addItem(appAutoItem)
+
+            let audioItem = NSMenuItem(title: "Capture Only \(attached.displayName) Audio",
+                                       action: #selector(menuToggleIsolateAudio), keyEquivalent: "")
+            audioItem.state = isolateAttachedAudio ? .on : .off
+            audioItem.target = self
+            statusMenu.addItem(audioItem)
+        }
+
+        let attachRoot = NSMenuItem(
+            title: windowAttachment.isAttached ? "Switch Attached Window" : "Attach to Window",
+            action: nil, keyEquivalent: "")
+        let attachSubmenu = NSMenu()
+        if includeLiveWindows {
+            let windows = windowAttachment.listAttachableWindows()
+            // Put known video players (UHF, IINA, VLC, etc.) at the top for quick access.
+            attachableMenuWindows = windows.sorted { lhs, rhs in
+                let lKnown = lhs.bundleIdentifier.map { AttachmentStore.knownVideoPlayerBundleIDs.contains($0) } ?? false
+                let rKnown = rhs.bundleIdentifier.map { AttachmentStore.knownVideoPlayerBundleIDs.contains($0) } ?? false
+                if lKnown != rKnown { return lKnown }
+                return false
+            }
+        }
+        if attachableMenuWindows.isEmpty {
+            let empty = NSMenuItem(title: "No open windows", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            attachSubmenu.addItem(empty)
+        } else {
+            for (index, win) in attachableMenuWindows.prefix(15).enumerated() {
+                let item = NSMenuItem(title: win.menuLabel,
+                                      action: #selector(menuAttachToWindow(_:)), keyEquivalent: "")
+                item.tag = index
+                item.target = self
+                if win.windowID == windowAttachment.attachedWindow?.windowID {
+                    item.state = .on
+                }
+                attachSubmenu.addItem(item)
+            }
+        }
+        attachRoot.submenu = attachSubmenu
+        statusMenu.addItem(attachRoot)
+
+        statusMenu.addItem(.separator())
 
         let settings = NSMenuItem(title: "Settings…",
                                   action: #selector(menuOpenAppSettings), keyEquivalent: ",")
         settings.target = self
-        menu.addItem(settings)
+        statusMenu.addItem(settings)
 
-        menu.addItem(.separator())
+        statusMenu.addItem(.separator())
 
         let lock = NSMenuItem(title: "Lock Position (click-through)",
-                              action: #selector(menuToggleLock), keyEquivalent: "")
-        lock.state = locked ? .on : .off
+                              action: #selector(menuToggleLock), keyEquivalent: "l")
+        lock.keyEquivalentModifierMask = [.command, .shift]
+        lock.state = effectiveLocked ? .on : .off
         lock.target = self
-        menu.addItem(lock)
+        statusMenu.addItem(lock)
 
         let perm = NSMenuItem(title: "Screen Recording Settings…",
                               action: #selector(menuOpenSettings), keyEquivalent: "")
         perm.target = self
-        menu.addItem(perm)
+        statusMenu.addItem(perm)
 
         let login = NSMenuItem(title: "Launch at Login",
                                action: #selector(menuToggleLaunchAtLogin), keyEquivalent: "")
         login.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
         login.target = self
-        menu.addItem(login)
+        statusMenu.addItem(login)
 
-        menu.addItem(.separator())
+        statusMenu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit LiveCaption",
                               action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        menu.addItem(quit)
-
-        statusItem.menu = menu
+        statusMenu.addItem(quit)
     }
 
     @objc private func menuToggleCaptioning() { toggleCaptioning() }
     @objc private func menuToggleLock() { toggleLock() }
     @objc private func menuOpenSettings() { openScreenRecordingSettings() }
     @objc private func menuOpenAppSettings() { openSettings() }
+
+    @objc private func menuAttachToWindow(_ sender: NSMenuItem) {
+        let idx = sender.tag
+        guard idx >= 0, idx < attachableMenuWindows.count else { return }
+        let target = attachableMenuWindows[idx]
+        temporarilyUnlocked = false
+        windowAttachment.attach(to: target)
+        if !captioning {
+            setCaptioning(true)
+        }
+    }
+
+    @objc private func menuDetachWindow() {
+        windowAttachment.detach(manual: true)
+    }
+
+    @objc private func menuToggleCurrentAppAutoAttach() {
+        let current = windowAttachment.attachedPlacement?.autoAttach ?? false
+        windowAttachment.setCurrentAppAutoAttach(!current)
+        refreshMenu()
+    }
+
+    @objc private func menuToggleIsolateAudio() {
+        setIsolateAttachedAudio(!isolateAttachedAudio)
+    }
 
     @objc private func menuToggleLaunchAtLogin() {
         do {
@@ -499,7 +751,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     // MARK: - Test feed
 
     private func startTestFeed(path: String) {
-        DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [client] in
+        DispatchQueue.global().async { [speech] in
             guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return }
             let pcm = data.count > 44 ? data.subdata(in: 44..<data.count) : data
             let frameBytes = 1600 * 2
@@ -510,7 +762,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let target = Double(n) * 0.1
                 let elapsed = Date().timeIntervalSince(start)
                 if target > elapsed { Thread.sleep(forTimeInterval: target - elapsed) }
-                client?.send(pcm: pcm.subdata(in: idx..<end))
+                speech?.feed(pcm: pcm.subdata(in: idx..<end))
                 idx = end; n += 1
             }
         }

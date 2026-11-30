@@ -1,35 +1,37 @@
 import AppKit
 
-/// A small AppKit settings window: ASR engine, language, caption style/size, and
-/// bilingual translation. Changes are reported immediately via callbacks.
+/// A small AppKit settings window: language, caption style/size, bilingual
+/// translation, and window attachment options. Changes are reported immediately.
 final class SettingsWindow: NSObject, NSWindowDelegate {
     private var window: NSWindow!
-    private let backendPopup = NSPopUpButton()
     private let languagePopup = NSPopUpButton()
     private let stylePopup = NSPopUpButton()
     private let fontSlider = NSSlider()
     private let fontValue = NSTextField(labelWithString: "")
     private let bilingualCheck = NSButton(checkboxWithTitle: "Show translation line", target: nil, action: nil)
     private let targetPopup = NSPopUpButton()
+    private let autoAttachCheck = NSButton(checkboxWithTitle: "Auto-attach to remembered apps", target: nil, action: nil)
+    private let autoClickThroughCheck = NSButton(checkboxWithTitle: "Click-through when attached (⌘⇧L to unlock)", target: nil, action: nil)
+    private let isolateAudioCheck = NSButton(checkboxWithTitle: "Capture only attached app’s audio", target: nil, action: nil)
+    private let forgetButton = NSButton(title: "Forget Saved Positions", target: nil, action: nil)
 
-    var onBackend: ((String) -> Void)?
     var onLanguage: ((String) -> Void)?
     var onStyle: ((String) -> Void)?
     var onFontSize: ((CGFloat) -> Void)?
     var onBilingual: ((Bool) -> Void)?
     var onTargetLanguage: ((String) -> Void)?
+    var onAutoAttach: ((Bool) -> Void)?
+    var onAutoClickThrough: ((Bool) -> Void)?
+    var onIsolateAudio: ((Bool) -> Void)?
+    var onForgetSavedApps: (() -> Void)?
 
-    init(backendLabels: [String], currentBackend: String,
-         languageLabels: [String], currentLanguage: String,
+    init(languageLabels: [String], currentLanguage: String,
          styleLabels: [String], currentStyle: String,
          currentFont: CGFloat,
-         bilingual: Bool, targetLabels: [String], currentTarget: String) {
+         bilingual: Bool, targetLabels: [String], currentTarget: String,
+         autoAttach: Bool, autoClickThrough: Bool, isolateAudio: Bool,
+         savedAppsCount: Int) {
         super.init()
-
-        backendPopup.addItems(withTitles: backendLabels)
-        backendPopup.selectItem(withTitle: currentBackend)
-        backendPopup.target = self
-        backendPopup.action = #selector(backendChanged)
 
         languagePopup.addItems(withTitles: languageLabels)
         languagePopup.selectItem(withTitle: currentLanguage)
@@ -58,17 +60,45 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         targetPopup.action = #selector(targetChanged)
         targetPopup.isEnabled = bilingual
 
+        autoAttachCheck.state = autoAttach ? .on : .off
+        autoAttachCheck.target = self
+        autoAttachCheck.action = #selector(autoAttachChanged)
+
+        autoClickThroughCheck.state = autoClickThrough ? .on : .off
+        autoClickThroughCheck.target = self
+        autoClickThroughCheck.action = #selector(autoClickThroughChanged)
+
+        isolateAudioCheck.state = isolateAudio ? .on : .off
+        isolateAudioCheck.target = self
+        isolateAudioCheck.action = #selector(isolateAudioChanged)
+
+        forgetButton.bezelStyle = .rounded
+        forgetButton.target = self
+        forgetButton.action = #selector(forgetClicked)
+        updateSavedAppsCount(savedAppsCount)
+
+        let attachmentStack = NSStackView(views: [
+            autoAttachCheck,
+            autoClickThroughCheck,
+            isolateAudioCheck,
+            forgetButton,
+        ])
+        attachmentStack.orientation = .vertical
+        attachmentStack.alignment = .leading
+        attachmentStack.spacing = 8
+
         let grid = NSGridView(views: [
-            [label("Engine"), backendPopup],
             [label("Language"), languagePopup],
             [label("Caption style"), stylePopup],
             [label("Caption size"), fontRow()],
             [label("Bilingual"), bilingualCheck],
             [label("Translate to"), targetPopup],
+            [label("Window snap"), attachmentStack],
         ])
         grid.rowSpacing = 16
         grid.columnSpacing = 14
         grid.column(at: 0).xPlacement = .trailing
+        grid.row(at: 5).yPlacement = .top
         grid.translatesAutoresizingMaskIntoConstraints = false
 
         let container = NSView()
@@ -81,7 +111,7 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         ])
 
         window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 460, height: 340),
+            contentRect: NSRect(x: 0, y: 0, width: 500, height: 420),
             styleMask: [.titled, .closable],
             backing: .buffered, defer: false)
         window.title = "LiveCaption Settings"
@@ -96,6 +126,17 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func updateSavedAppsCount(_ count: Int) {
+        forgetButton.title = count > 0
+            ? "Forget Saved Positions (\(count))"
+            : "Forget Saved Positions"
+        forgetButton.isEnabled = count > 0
+    }
+
+    func updateIsolateAudio(_ on: Bool) {
+        isolateAudioCheck.state = on ? .on : .off
+    }
+
     private func label(_ s: String) -> NSTextField {
         NSTextField(labelWithString: s)
     }
@@ -107,10 +148,6 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
         fontSlider.widthAnchor.constraint(equalToConstant: 200).isActive = true
         fontValue.widthAnchor.constraint(equalToConstant: 48).isActive = true
         return row
-    }
-
-    @objc private func backendChanged() {
-        if let t = backendPopup.titleOfSelectedItem { onBackend?(t) }
     }
 
     @objc private func languageChanged() {
@@ -135,5 +172,21 @@ final class SettingsWindow: NSObject, NSWindowDelegate {
 
     @objc private func targetChanged() {
         if let t = targetPopup.titleOfSelectedItem { onTargetLanguage?(t) }
+    }
+
+    @objc private func autoAttachChanged() {
+        onAutoAttach?(autoAttachCheck.state == .on)
+    }
+
+    @objc private func autoClickThroughChanged() {
+        onAutoClickThrough?(autoClickThroughCheck.state == .on)
+    }
+
+    @objc private func isolateAudioChanged() {
+        onIsolateAudio?(isolateAudioCheck.state == .on)
+    }
+
+    @objc private func forgetClicked() {
+        onForgetSavedApps?()
     }
 }
