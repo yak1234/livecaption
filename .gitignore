@@ -67,5 +67,11 @@ experiments/mlx/nemotron-mlx-8bit/
 *.swo
 *~
 
+# Local agent skills
+.agents/
+.claude/
+agent/
+skills-lock.json
+
 # OS files
 Thumbs.db

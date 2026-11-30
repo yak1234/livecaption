@@ -158,6 +158,25 @@ class NemotronMLXBackend:
                 for s in res.sentences for tk in s.tokens]
         return res.text.strip(), self.language, toks
 
+    def create_stream(self, lookahead):
+        """Cache-aware session: each audio frame is encoded once, so emitted text
+        is final. `lookahead` is the encoder's right context in 80 ms frames."""
+        session = self.model.create_streaming_session(language=self.language)
+        session.att_context_size = [session.att_context_size[0], lookahead]
+        session.reset()
+        return session
+
+    @staticmethod
+    def drain_stream(session):
+        """Decode everything fed so far. step() can return nothing while work
+        remains (its budget also counts blanks), so check the queues directly."""
+        pieces = []
+        while True:
+            new = session.step()
+            pieces += new
+            if not new and not session._encoded and not session._audio:
+                return pieces
+
 
 def make_backend(name, model_path, language):
     if name == "qwen":
@@ -167,6 +186,16 @@ def make_backend(name, model_path, language):
 
 _SENT_END = ".?!؟。！？…"
 _CLAUSE = ",،;؛:"
+
+
+def has_words(text):
+    return any(c.isalnum() for c in text)
+
+
+def clean_chunk(text):
+    """Trim a chunk, dropping leading punctuation that belongs to the previous one
+    (the model can add it after that chunk was already cut)."""
+    return text.strip().lstrip(_CLAUSE + _SENT_END + " ")
 
 
 def split_chunks(tokens, finalize, soft, hard, pause, commit_until):
@@ -203,17 +232,157 @@ def split_chunks(tokens, finalize, soft, hard, pause, commit_until):
             if not finalize and t_end > commit_until:
                 break                      # rest is too close to the live edge
             seg = tokens[start_i:i + 1]
-            text = "".join(x[0] for x in seg).strip()
+            text = clean_chunk("".join(x[0] for x in seg))
             if text:
                 chunks.append((text, seg[0][1], seg[-1][2]))
             start_i = i + 1
 
     tail = tokens[start_i:]
-    pending = "".join(x[0] for x in tail).strip()
+    pending = clean_chunk("".join(x[0] for x in tail))
     if finalize and pending:
         chunks.append((pending, tail[0][1], tail[-1][2]))
         pending = ""
     return chunks, pending
+
+
+class StreamChunker:
+    """Group streamed text pieces into bounded chunks using the audio clock, since
+    streaming has no token timestamps. Preference matches split_chunks: sentence end,
+    then a clause or pause past `soft`, then the `hard` cap. Times are in seconds."""
+
+    def __init__(self, soft, hard, pause, hang):
+        self.soft, self.hard, self.pause, self.hang = soft, hard, pause, hang
+        self._text = ""
+        self._start = 0.0
+        self.last = 0.0         # audio time of the most recent piece
+        self._cut = False       # a cut is wanted at the next word start
+
+    @property
+    def pending(self):
+        return clean_chunk(self._text)
+
+    def _commit(self):
+        text = self.pending
+        self._text = ""
+        self._cut = False
+        return [text] if has_words(text) else []
+
+    def add(self, piece, now):
+        out = []
+        if self._text and piece:
+            first = piece[0]
+            space = first == " "
+            age = now - self._start
+            if ((self._cut and (space or not first.isascii()))
+                    or (space and age >= self.hard)
+                    or age >= self.hard * 1.5):   # unspaced scripts have no word starts
+                out = self._commit()
+            elif first.isascii() and first.isalnum():
+                self._cut = False               # mid-token, e.g. the 5 in "3.5"
+        if not self._text:
+            self._start = now
+        self._text += piece
+        self.last = now
+        if any(c in piece for c in _SENT_END):
+            self._cut = True
+        elif now - self._start >= self.soft and any(c in piece for c in _CLAUSE):
+            self._cut = True
+        return out
+
+    def tick(self, now):
+        """Commit on quiet: a wanted cut or a chunk past `soft` after a pause, or
+        anything once the speaker has been silent for `hang`."""
+        if not self._text:
+            return []
+        quiet = now - self.last
+        past_soft = now - self._start >= self.soft
+        if quiet >= self.hang or (quiet >= self.pause and (self._cut or past_soft)):
+            return self._commit()
+        return []
+
+
+def handle_client_streaming(conn: socket.socket, transcriber, args):
+    """Serve one client with cache-aware streaming: only new audio is processed."""
+    buf = AudioBuffer()
+    stop = threading.Event()
+
+    def reader():
+        conn.settimeout(1.0)
+        while not stop.is_set():
+            try:
+                data = conn.recv(65536)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if not data:
+                break
+            buf.append_pcm16(data)
+        stop.set()
+
+    threading.Thread(target=reader, daemon=True).start()
+
+    def send(obj):
+        try:
+            conn.sendall((json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8"))
+        except OSError:
+            stop.set()
+
+    send({"type": "ready"})
+
+    session = transcriber.create_stream(args.lookahead)
+    # Text arrives in bursts, one per encoder chunk, so a gap that long isn't a pause.
+    burst = (args.lookahead + 1) * 0.08
+    chunker = StreamChunker(args.chunk_soft, args.chunk_hard,
+                            args.pause + burst, args.silence_hang + burst)
+    lang = transcriber.language
+    seq = 0
+    heard = 0
+    last_pending = ""
+
+    def send_finals(texts):
+        nonlocal seq, last_pending
+        for text in texts:
+            send({"type": "final", "seq": seq, "text": text, "lang": lang})
+            seq += 1
+            last_pending = ""
+
+    while not stop.is_set():
+        time.sleep(args.hop)
+        new = buf.drain()
+        if len(new):
+            heard += len(new)
+        now = heard / SAMPLE_RATE
+        try:
+            if len(new):
+                session.feed(new)
+            pieces = transcriber.drain_stream(session)
+        except Exception as exc:  # keep the session alive on a transient error
+            print(f"[sidecar] stream error: {exc}", flush=True)
+            session.reset()
+            continue
+
+        for piece in pieces:
+            send_finals(chunker.add(piece, now))
+        send_finals(chunker.tick(now))
+
+        pending = chunker.pending
+        if has_words(pending) and pending != last_pending:
+            send({"type": "caption", "seq": seq, "pending": pending, "lang": lang})
+            last_pending = pending
+
+        # After a long quiet stretch, start fresh so auto-detect can re-decide the
+        # language. Only while it's quiet now, so the start of a word isn't lost.
+        if (not pending and now - chunker.last >= args.stream_reset and len(new)
+                and not trailing_silence(new, args.silence_rms)[1]):
+            session.reset()
+            chunker.last = now
+
+    stop.set()
+    try:
+        conn.close()
+    except OSError:
+        pass
 
 
 def handle_client(conn: socket.socket, transcriber, args):
@@ -314,9 +483,11 @@ def handle_client(conn: socket.socket, transcriber, args):
             uncommitted, finalize, args.chunk_soft, args.chunk_hard, args.pause, commit_until)
 
         for ctext, _, cend in chunks:
-            send({"type": "final", "seq": seq, "text": ctext, "lang": lang})
-            seq += 1
             committed_end = cend
+            # Late punctuation after a cut can form a chunk with no words in it.
+            if has_words(ctext):
+                send({"type": "final", "seq": seq, "text": ctext, "lang": lang})
+                seq += 1
 
         if finalize:
             win = np.zeros(0, dtype=np.float32)
@@ -325,7 +496,7 @@ def handle_client(conn: socket.socket, transcriber, args):
             last_interim_at = 0.0
             continue
 
-        if pending_text and pending_text != last_pending:
+        if has_words(pending_text) and pending_text != last_pending:
             send({"type": "caption", "seq": seq, "pending": pending_text, "lang": lang})
             last_pending = pending_text
 
@@ -363,6 +534,12 @@ def main():
     ap.add_argument("--commit-lag", type=float, default=0.5,
                     help="Only commit text this many seconds behind the live edge "
                          "(so half-spoken words aren't committed then re-transcribed)")
+    ap.add_argument("--streaming", action="store_true",
+                    help="Nemotron only: cache-aware streaming instead of re-transcribing")
+    ap.add_argument("--lookahead", type=int, default=3, choices=[0, 3, 6, 13],
+                    help="Streaming look-ahead in 80 ms frames (more is slower, more accurate)")
+    ap.add_argument("--stream-reset", type=float, default=5.0,
+                    help="Quiet seconds after which a streaming session starts fresh")
     ap.add_argument("--silence-rms", type=float, default=0.012,
                     help="RMS below this counts as silence")
     ap.add_argument("--silence-hang", type=float, default=0.5,
@@ -370,6 +547,9 @@ def main():
     args = ap.parse_args()
 
     transcriber = make_backend(args.backend, args.model, args.language)
+    if args.streaming and args.backend != "nemotron-mlx":
+        ap.error("--streaming requires --backend nemotron-mlx")
+    handler = handle_client_streaming if args.streaming else handle_client
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -381,7 +561,7 @@ def main():
         conn, addr = srv.accept()
         print(f"[sidecar] client connected: {addr}", flush=True)
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        handle_client(conn, transcriber, args)
+        handler(conn, transcriber, args)
         print("[sidecar] client disconnected", flush=True)
 
 

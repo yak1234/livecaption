@@ -24,5 +24,5 @@ SOFTWARE.
 
 Note on model weights: this repository does not redistribute machine-learning
 model weights. The download script fetches them from Hugging Face and other
-public hosts. Each model carries its own license (e.g. Qwen, Nemotron, NLLB);
+public hosts. Each model carries its own license (e.g. Qwen, Nemotron, Hy-MT2);
 please review the license of each model before downloading or distributing it.

@@ -8,7 +8,7 @@ license = { text = "MIT" }
 authors = [
     { name = "Yakub Rabiutheen" },
 ]
-keywords = ["asr", "live-caption", "translation", "macos", "nllb", "qwen"]
+keywords = ["asr", "live-caption", "translation", "macos", "hy-mt2", "qwen"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "License :: OSI Approved :: MIT License",
@@ -17,7 +17,6 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
 ]
 dependencies = [
-    "langdetect>=1.0.9",
     "numpy>=1.24.0",
     "protobuf>=4.0.0",
     "qwen-asr>=0.0.6",
@@ -29,7 +28,6 @@ dependencies = [
 [project.scripts]
 # Optional entry points; the Swift app spawns scripts directly.
 livecaption-asr = "sidecar:main"
-livecaption-translate = "translate_sidecar:main"
 
 [project.optional-dependencies]
 dev = [

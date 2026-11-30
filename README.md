@@ -23,11 +23,10 @@ chunks to a local translation sidecar.
 │   ├── Package.swift
 │   └── Sources/LiveCaption/     # Swift source
 ├── aligner.py                   # SimAlign-style word alignment (XLM-R)
-├── langmap.py                   # ASR locale -> FLORES-200 code mapping
 ├── main.py                      # Convenience sidecar launcher
 ├── segmenter.py                 # Punctuation-based sentence splitting
 ├── sidecar.py                   # ASR sidecar (Nemotron MLX or Qwen)
-├── translate_sidecar.py         # Translation sidecar (NLLB)
+├── translate_sidecar.py         # Translation sidecar (Hy-MT2)
 ├── models/                      # Downloaded model weights (not committed)
 ├── experiments/mlx/             # MLX-specific virtual env + Nemotron weights
 └── scripts/download-models.sh   # Helper to download all model weights
@@ -38,10 +37,10 @@ chunks to a local translation sidecar.
 ### 1. Clone and create the Python environments
 
 ```bash
-# Root environment: torch, transformers, NLLB, Qwen ASR
+# Root environment: torch, transformers, Qwen ASR
 uv sync
 
-# MLX environment: Nemotron ASR backend
+# MLX environment: Nemotron ASR, Hy-MT2 translation, word alignment
 uv sync --project experiments/mlx
 ```
 
@@ -54,7 +53,7 @@ uv sync --project experiments/mlx
 This fetches:
 
 - `Qwen/Qwen3-ASR-0.6B` -> `models/Qwen3-ASR-0.6B/`
-- `facebook/nllb-200-distilled-600M` -> `models/nllb-200-distilled-600M/`
+- `mlx-community/Hy-MT2-1.8B-4bit` -> `models/Hy-MT2-1.8B-4bit/`
 - `mlx-community/nemotron-3.5-asr-streaming-0.6b-8bit` ->
   `experiments/mlx/nemotron-mlx-8bit/`
 
@@ -118,9 +117,12 @@ The sidecars listen on TCP ports 8766 (ASR) and 8767 (translation).
   - Interim results are emitted while speech is ongoing.
   - Finalized utterances are split into bounded chunks and tagged with a
     monotonically increasing `seq`.
+  - Nemotron runs in cache-aware streaming mode: each audio frame is encoded
+    once and emitted text is final. To compare with re-transcribing, run
+    `defaults write com.yakub.livecaption streaming -bool false` and relaunch.
 - **Translation sidecar (`translate_sidecar.py`):**
   - Receives completed source chunks by `seq`.
-  - Translates each with NLLB and emits the result under the same `seq`, so the
+  - Translates each with Hy-MT2 and emits the result under the same `seq`, so the
     UI can show source + translation as a matched pair.
   - Optionally includes `align` word-level links produced by `aligner.py`.
 
@@ -130,7 +132,6 @@ The Python helpers have inline self-tests:
 
 ```bash
 uv run python segmenter.py
-uv run python langmap.py
 ```
 
 ## License
@@ -143,7 +144,7 @@ model hubs and are subject to their own licenses:
 
 - Qwen3-ASR: see the Qwen model license on Hugging Face.
 - Nemotron: see the NVIDIA license on Hugging Face / mlx-community.
-- NLLB: see the Meta/NLLB license on Hugging Face.
+- Hy-MT2: Apache-2.0; see the Tencent model card on Hugging Face.
 
 ## Notes
 

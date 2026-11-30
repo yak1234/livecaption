@@ -24,7 +24,8 @@ def run(asr: bool, translate: bool, backend: str) -> int:
             print("Starting ASR sidecar:", " ".join(cmd))
             procs.append(subprocess.Popen(cmd, cwd=ROOT))
         if translate:
-            cmd = [sys.executable, str(ROOT / "translate_sidecar.py")]
+            mlx_python = ROOT / "experiments" / "mlx" / ".venv" / "bin" / "python"
+            cmd = [str(mlx_python), str(ROOT / "translate_sidecar.py")]
             print("Starting translation sidecar:", " ".join(cmd))
             procs.append(subprocess.Popen(cmd, cwd=ROOT))
         if not procs:

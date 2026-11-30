@@ -8,16 +8,19 @@ the app can pair source sentence N with translation N. The in-progress sentence
 arrives repeatedly as a provisional (final=false) and is re-translated (throttled)
 until it completes (final=true) and is translated once more.
 
-Runs under the torch venv. Backends are pluggable/swappable via make_translator.
+Runs under the MLX venv (experiments/mlx), which also has torch for the aligner.
 
 Protocol (client -> server), one JSON object per line:
   {"type": "source", "seq": 3, "text": "<sentence>", "final": true|false,
-   "lang": "fr-FR", "tgt": "eng_Latn"}
-  {"type": "reset"}                      # clear state (captioning stopped)
+   "tgt": "English", "session": 2}
+  {"type": "reset"}                      # clear state (seq numbering restarted)
 
 Protocol (server -> client), one JSON object per line:
   {"type": "ready"}
-  {"type": "translation", "seq": 3, "text": "...", "final": true|false}
+  {"type": "translation", "seq": 3, "text": "...", "final": true|false, "session": 2}
+
+`session` is echoed unchanged so the client can drop translations that were still
+in flight when it reset.
 """
 
 import argparse
@@ -27,67 +30,44 @@ import socket
 import threading
 import time
 
-from langmap import detect_to_flores, to_flores
-
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TGT = "eng_Latn"
-DEFAULT_SRC = "eng_Latn"   # last-resort source when tag is unknown and detection fails
+DEFAULT_MODEL = "mlx-community/Hy-MT2-1.8B-4bit"
+DEFAULT_TGT = "English"
 
 
-class Translator:
-    """Translation backend interface. A new engine implements translate()."""
-
-    def translate(self, text: str, src_flores: str, tgt_flores: str) -> str:
-        raise NotImplementedError
-
-
-class NLLBTranslator(Translator):
-    """facebook/nllb-200-distilled-600M via transformers on Apple MPS. Greedy
-    decode (num_beams=1) for low live latency."""
+class HyMT2Translator:
+    """Tencent Hy-MT2 1.8B (4-bit) via mlx-lm. It infers the source language from
+    the text, so only the target language name is needed."""
 
     def __init__(self, model_path=None):
-        import torch
-        from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
+        from mlx_lm import generate, load
 
-        self._torch = torch
-        self.device = "mps" if torch.backends.mps.is_available() else "cpu"
-        dtype = torch.float16 if self.device == "mps" else torch.float32
+        self._generate = generate
         path = model_path or self._default_model()
-
-        print(f"[translate] [nllb] loading {path} on {self.device} ...", flush=True)
+        print(f"[translate] [hy-mt2] loading {path} ...", flush=True)
         t0 = time.time()
-        self.tok = AutoTokenizer.from_pretrained(path)
-        self.model = AutoModelForSeq2SeqLM.from_pretrained(path, torch_dtype=dtype).to(self.device)
-        self.model.eval()
-        print(f"[translate] [nllb] loaded in {time.time() - t0:.1f}s, warming up ...", flush=True)
-        self.translate("warm up.", "eng_Latn", "fra_Latn")
+        self.model, self.tok = load(path)
+        print(f"[translate] [hy-mt2] loaded in {time.time() - t0:.1f}s, warming up ...", flush=True)
+        self.translate("warm up.", "French")
         print("[translate] warm and ready", flush=True)
 
     @staticmethod
     def _default_model():
-        env = os.environ.get("NLLB_MODEL")
+        env = os.environ.get("HY_MT_MODEL")
         if env:
             return env
-        local = os.path.join(SCRIPT_DIR, "models", "nllb-200-distilled-600M")
-        return local if os.path.isdir(local) else "facebook/nllb-200-distilled-600M"
+        local = os.path.join(SCRIPT_DIR, "models", "Hy-MT2-1.8B-4bit")
+        return local if os.path.isdir(local) else DEFAULT_MODEL
 
-    def translate(self, text: str, src_flores: str, tgt_flores: str) -> str:
+    def translate(self, text: str, tgt: str) -> str:
         text = text.strip()
         if not text:
             return ""
-        self.tok.src_lang = src_flores
-        inputs = self.tok(text, return_tensors="pt", truncation=True, max_length=512).to(self.device)
-        bos = self.tok.convert_tokens_to_ids(tgt_flores)
-        with self._torch.no_grad():
-            out = self.model.generate(
-                **inputs, forced_bos_token_id=bos, num_beams=1, max_new_tokens=256
-            )
-        return self.tok.batch_decode(out, skip_special_tokens=True)[0].strip()
-
-
-def make_translator(name, model_path):
-    # Single seam for swapping engines (nllb today; argos/api/mlx later).
-    return NLLBTranslator(model_path)
+        request = (f"Translate the following text into {tgt}. Note that you should only "
+                   f"output the translated result without any additional explanation:\n\n{text}")
+        prompt = self.tok.apply_chat_template([{"role": "user", "content": request}],
+                                              add_generation_prompt=True, tokenize=False)
+        return self._generate(self.model, self.tok, prompt=prompt, max_tokens=256).strip()
 
 
 class StreamState:
@@ -96,27 +76,22 @@ class StreamState:
 
     def __init__(self):
         self.lock = threading.Lock()
-        self.finals = []     # queued completed sentences: (seq, text, lang, tgt)
-        self.prov = None     # latest in-progress sentence: (seq, text, lang, tgt)
+        self.finals = []     # queued completed sentences: (seq, text, tgt, session)
+        self.prov = None     # latest in-progress sentence: (seq, text, tgt, session)
         self.epoch = 0       # bumped on reset so the loop can drop stale per-seq state
 
-    def on_source(self, seq, text, final, lang, tgt):
+    def on_source(self, seq, text, final, tgt, session):
         with self.lock:
             if final:
-                self.finals.append((seq, text, lang, tgt))
+                self.finals.append((seq, text, tgt, session))
             else:
-                self.prov = (seq, text, lang, tgt)
+                self.prov = (seq, text, tgt, session)
 
     def reset(self):
         with self.lock:
             self.finals = []
             self.prov = None
             self.epoch += 1
-
-
-def _resolve_src(lang_tag, text):
-    """FLORES source code: explicit tag first, then text detection, then default."""
-    return to_flores(lang_tag) or detect_to_flores(text) or DEFAULT_SRC
 
 
 def handle_client(conn: socket.socket, translator, args, aligner=None):
@@ -154,7 +129,8 @@ def handle_client(conn: socket.socket, translator, args, aligner=None):
                     st.reset()
                 elif msg.get("type") == "source":
                     st.on_source(msg.get("seq", 0), msg.get("text", ""),
-                                 bool(msg.get("final")), msg.get("lang"), msg.get("tgt"))
+                                 bool(msg.get("final")), msg.get("tgt") or DEFAULT_TGT,
+                                 msg.get("session"))
         stop.set()
 
     rt = threading.Thread(target=reader, daemon=True)
@@ -166,9 +142,9 @@ def handle_client(conn: socket.socket, translator, args, aligner=None):
     last_prov_at = 0.0
     epoch = st.epoch
 
-    def translate(text, lang, tgt):
+    def translate(text, tgt):
         try:
-            return translator.translate(text, _resolve_src(lang, text), tgt)
+            return translator.translate(text, tgt)
         except Exception as exc:
             print(f"[translate] error: {exc}", flush=True)
             return ""
@@ -186,12 +162,13 @@ def handle_client(conn: socket.socket, translator, args, aligner=None):
             prov = st.prov
 
         # Commit completed sentences (translate once each, with word links).
-        for seq, text, lang, tgt in finals:
+        for seq, text, tgt, session in finals:
             if seq in done:
                 continue
-            out = translate(text, lang, tgt)
+            out = translate(text, tgt)
             if out:
-                msg = {"type": "translation", "seq": seq, "text": out, "final": True}
+                msg = {"type": "translation", "seq": seq, "text": out, "final": True,
+                       "session": session}
                 if aligner is not None:
                     try:
                         msg["src"] = text
@@ -205,13 +182,14 @@ def handle_client(conn: socket.socket, translator, args, aligner=None):
 
         # Provisional: live translation of the in-progress sentence, throttled.
         if prov:
-            seq, text, lang, tgt = prov
+            seq, text, tgt, session = prov
             now = time.time()
             if (seq not in done and text and (seq, text) != last_prov_key
                     and (now - last_prov_at) >= args.interim_every):
-                out = translate(text, lang, tgt)
+                out = translate(text, tgt)
                 if out:
-                    send({"type": "translation", "seq": seq, "text": out, "final": False})
+                    send({"type": "translation", "seq": seq, "text": out, "final": False,
+                          "session": session})
                 last_prov_key = (seq, text)
                 last_prov_at = now
 
@@ -224,9 +202,7 @@ def handle_client(conn: socket.socket, translator, args, aligner=None):
 
 def main():
     ap = argparse.ArgumentParser(description="Live-translation sidecar")
-    ap.add_argument("--backend", default="nllb", choices=["nllb"],
-                    help="translation backend (default nllb)")
-    ap.add_argument("--model", default=None, help="model path or HF id; auto-resolved if omitted")
+    ap.add_argument("--model", default=None, help="MLX model path or HF id; auto-resolved if omitted")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8767)
     ap.add_argument("--hop", type=float, default=0.15, help="processing loop tick (s)")
@@ -236,7 +212,7 @@ def main():
                     help="disable word alignment (skips loading XLM-R)")
     args = ap.parse_args()
 
-    translator = make_translator(args.backend, args.model)
+    translator = HyMT2Translator(args.model)
     aligner = None
     if not args.no_align:
         from aligner import WordAligner

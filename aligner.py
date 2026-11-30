@@ -6,7 +6,7 @@ sentence, the middle-layer contextual embeddings are averaged per word, and word
 are linked by mutual-nearest-neighbour cosine similarity. No training, no
 dictionary -- it rides on XLM-R's shared cross-lingual embedding space.
 
-Runs in the torch venv alongside NLLB. ~25 ms per pair on MPS.
+Runs in the MLX venv alongside the translator, using torch. ~25 ms per pair on MPS.
 
     WordAligner().align(src_text, tgt_text) -> [[i, j], ...]
         i indexes src_text.split(), j indexes tgt_text.split().
