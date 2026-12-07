@@ -15,10 +15,11 @@
 
 | Path | Status | Purpose |
 |---|---|---|
-| `app/Sources/LiveCaption/` | **Active (shipping)** | Standalone Swift macOS 15 app (12 source files, `AppController` in `main.swift`) |
-| `app/Tests/LiveCaptionTests/` | **Active** | Swift `XCTest` unit tests (`StreamChunkerTests`, `RollingTextStreamTests`, `WindowAttachmentTests`) |
+| `app/Sources/LiveCaption/` | **Active (shipping)** | Standalone Swift macOS 15 app (15 source files, `AppController` in `main.swift`) |
+| `app/Tests/LiveCaptionTests/` | **Active** | Swift `XCTest` unit tests (`StreamChunkerTests`, `RollingTextStreamTests`, `WindowAttachmentTests`, `CaptionStoreTests`) |
 | `app/Vendor/SpeechSwift/` | **Active (vendored)** | Trimmed fork of `soniqo/speech-swift` exposing only `NemotronStreamingASR` (vendored to avoid an upstream `mlx-swift-lm` version pin conflict) |
 | `scripts/build-app.sh` | **Active** | Release build, bundle assembly (`LiveCaption.app`), and Developer ID / ad-hoc codesigning |
+| `scripts/enrich_stanza.py` | **Active (optional batch)** | CPU-only Stanza batch NLP enrichment (`tokenize,mwt,pos,lemma`) over `captions.sqlite` saved phrases |
 | `main.py`, `sidecar.py`, `translate_sidecar.py`, `aligner.py`, `segmenter.py`, `experiments/mlx/`, `scripts/download-models.sh` | **Legacy** | Superseded Python TCP sidecar pipeline (ports 8766/8767); not spawned or required by the current Swift app |
 | `design_handoff/` | **Prototype only** | High-fidelity React/HTML mocks for an earlier "Polyglot" language-learning player concept; not part of the shipping app |
 
@@ -45,7 +46,7 @@ WindowAttachmentManager.swift (CGWindowListCopyWindowInfo + NSWorkspace)
 # 1. Ensure Xcode's Metal Toolchain is installed (required to compile mlx-swift shaders)
 xcodebuild -downloadComponent MetalToolchain
 
-# 2. Run all Swift unit tests (23 tests across 3 suites)
+# 2. Run all Swift unit tests (31 tests across 4 suites)
 cd app && swift test
 
 # 3. Build and sign LiveCaption.app at the repository root
@@ -62,8 +63,12 @@ ditto LiveCaption.app /Applications/LiveCaption.app
 - **Global hotkeys** (`app/Sources/LiveCaption/HotKey.swift`, registered via Carbon in `main.swift` — no Accessibility permission required):
   - `Cmd + Shift + C`: Start / Stop captions
   - `Cmd + Shift + L`: Toggle click-through lock (unlocks an attached overlay so it can be dragged, resized, or detached)
+  - `Cmd + Shift + S`: Save current live caption phrase (works in click-through mode; shows brief toast pill)
+  - `Cmd + Shift + H`: Open **Phrases & History** window (`LibraryWindow.swift`)
 - **Permissions**: Requires macOS **Screen Recording** permission (`CGPreflightScreenCaptureAccess`) for `ScreenCaptureKit` audio capture and window titles. First grant requires restarting the app.
-- **Model cache**: Models download automatically on first launch into `~/Library/Application Support/LiveCaption/Models/` (ASR via `QWEN3_CACHE_DIR`; translation weights under `Models/hub/`).
+- **Data & model storage**:
+  - Models download automatically on first launch into `~/Library/Application Support/LiveCaption/Models/` (ASR via `QWEN3_CACHE_DIR`; translation weights under `Models/hub/`).
+  - SQLite caption history & saved phrases live at `~/Library/Application Support/LiveCaption/captions.sqlite` (WAL + FTS5; unstarred history auto-pruned after 14 days).
 - **Persisted `UserDefaults` keys** (`com.yakub.livecaption`):
   - `language`, `targetLanguage`, `bilingual`, `captionStyle` (`Netflix` | `HUD` | `Transparent`), `fontSize`
   - `autoAttach`, `autoClickThroughWhenAttached`, `isolateAttachedAudio`

@@ -52,7 +52,7 @@ SwiftPM builds (`swift test` or `swift build -c release`) can occasionally omit 
 
 ### Swift Unit Test Suite (`app/Tests/LiveCaptionTests/`)
 
-Run all 23 unit tests:
+Run all 31 unit tests:
 
 ```bash
 cd app && swift test
@@ -62,12 +62,26 @@ cd app && swift test
 |---|---|
 | `StreamChunkerTests.swift` (11 tests) | Sentence/clause/hard-limit/pause cuts, decimals (`3.5`), CJK unspaced scripts, late punctuation cleanup, `SpeechEngine.pieces` & `newText` revisions, `SpeechEngine.trimPCMBuffer` & `rms` silence measurement |
 | `RollingTextStreamTests.swift` (5 tests) | Latest-finalized + live pending history cap, brief interjection continuity, stale provisional rejection, active (`4.5s`) and idle (`6.0s`) expiry, `syncMinimumSeq` cross-pill alignment with 1-chunk grace lag |
-| `WindowAttachmentTests.swift` (7 tests) | Quartz↔Cocoa multi-display coordinate round-trips, relative placement across resize/fullscreen/narrow windows, `attach(to:)` callback ordering, magnetic center snap & detach hysteresis, occlusion detection (same-PID ignore, corner overlap vs covered caption bar), fullscreen detection, `AttachmentStore` persistence & browser heuristics |
+| `WindowAttachmentTests.swift` (10 tests) | Quartz↔Cocoa multi-display coordinate round-trips, relative placement across resize/fullscreen/narrow windows, `attach(to:)` callback ordering, magnetic center snap & detach hysteresis, occlusion detection, fullscreen detection, `AttachmentStore` persistence, and `ActiveAudioDetector` browser/WebKit helper matching, 10s grace window, & silent-Finder auto-attach filtering |
+| `CaptionStoreTests.swift` (5 tests) | SQLite session/utterance upsert, live `⌘⇧S` save + async translation backfill, mid-sentence stitching, diacritic-insensitive FTS5 search & Arabic RTL detection, 14-day retention pruning preserving starred/saved rows, and Anki TSV / CSV exports |
+
+### Batch Stanza Enrichment (`scripts/enrich_stanza.py`)
+
+For languages without built-in macOS `NLTagger` lemmatization/POS (such as Arabic) or uniform neural lemmas/MWT clitic splitting across languages, run Stanza offline in batch (CPU-only, lightweight `tokenize,mwt,pos,lemma` processors, one language at a time to cap peak RAM and free it on exit):
+
+```bash
+# Install stanza once in the Python venv if not present:
+uv pip install stanza
+
+# Enrich all pending saved phrases (or trigger from the Phrases & History window):
+.venv/bin/python scripts/enrich_stanza.py
+```
 
 ### CLI Debug / Smoke-Test Flags (`app/Sources/LiveCaption/main.swift`)
 
 - `--test-wav <path>`: Bypasses `ScreenCaptureKit` and streams a local 16 kHz mono 16-bit WAV file (skipping the 44-byte header) in real-time 100 ms frames into `SpeechEngine`, printing finalized `SRC <seq>:` and `TGT <seq>:` lines to stdout. Useful for deterministic ASR/translation evaluation without live system audio.
 - `--settings`: Opens the `SettingsWindow` immediately on launch.
+- `--library`: Opens the `LibraryWindow` (Phrases & History) immediately on launch.
 - `--log-perm`: Writes `screenRecordingGranted=<true|false>` to `/tmp/livecaption_perm.txt` on launch before prompting (also enabled automatically with `--test-wav`).
 
 ## Legacy Python Sidecars & Non-Shipping Prototypes
