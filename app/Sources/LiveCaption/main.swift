@@ -43,6 +43,7 @@ let targetLanguages: [(label: String, modelName: String)] = [
 final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let overlay = CaptionOverlay()
     private let attachmentStore = AttachmentStore()
+    private let captionStore = CaptionStore()
     private lazy var windowAttachment = WindowAttachmentManager(store: attachmentStore)
     private lazy var snapManager = MagneticSnapManager(attachmentManager: windowAttachment)
     private var speech: SpeechEngine!
@@ -50,6 +51,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
     private var modelsDirectory: URL!
+    private var sessionStartTask: Task<Int64, Never>?
+    private var libraryWindow: LibraryWindow?
 
     // Translation pipeline (optional; loaded only when bilingual is on).
     private var translator: Translator?
@@ -114,6 +117,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                      modifiers: HotKeyCenter.cmd | HotKeyCenter.shift) {
             [weak self] in self?.toggleLock()
         }
+        // Global shortcut: Cmd+Shift+S saves the current live caption phrase (works while click-through).
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_S),
+                                     modifiers: HotKeyCenter.cmd | HotKeyCenter.shift) {
+            [weak self] in self?.saveCurrentPhrase()
+        }
+        // Global shortcut: Cmd+Shift+H opens the Phrases & History window.
+        HotKeyCenter.shared.register(keyCode: UInt32(kVK_ANSI_H),
+                                     modifiers: HotKeyCenter.cmd | HotKeyCenter.shift) {
+            [weak self] in self?.openLibrary()
+        }
+
+        // Background maintenance: prune unstarred log entries older than 14 days.
+        Task { [captionStore] in
+            _ = await captionStore.pruneOldHistory()
+        }
 
         let testWav = CommandLine.arguments.firstIndex(of: "--test-wav").flatMap {
             $0 + 1 < CommandLine.arguments.count ? CommandLine.arguments[$0 + 1] : nil
@@ -129,6 +147,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if testWav != nil {
             overlay.show()
             captioning = true
+            beginTranscriptSession()
             windowAttachment.start()
             refreshMenu()
             return
@@ -138,6 +157,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setCaptioning(true)
 
         if CommandLine.arguments.contains("--settings") { openSettings() }
+        if CommandLine.arguments.contains("--library") { openLibrary() }
     }
 
     private static func makeModelsDirectory() -> URL {
@@ -168,10 +188,88 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        endTranscriptSession()
         windowAttachment.stop()
         autoLockTimer?.invalidate()
         capture?.stop()
         translatorTask?.cancel()
+    }
+
+    // MARK: - Transcript persistence & Saved Phrases
+
+    private func beginTranscriptSession() {
+        endTranscriptSession()
+        let store = captionStore
+        let bundleID = windowAttachment.attachedWindow?.bundleIdentifier
+        let appName = windowAttachment.attachedWindow?.displayName ?? "System Audio"
+        let srcLang = languageLabel
+        let tgtLang = targetLabel
+        sessionStartTask = Task {
+            await store.startSession(
+                appBundleID: bundleID,
+                appName: appName,
+                sourceLang: srcLang,
+                targetLang: tgtLang
+            )
+        }
+    }
+
+    private func updateActiveSessionContext() {
+        guard let task = sessionStartTask else { return }
+        let store = captionStore
+        let bundleID = windowAttachment.attachedWindow?.bundleIdentifier
+        let appName = windowAttachment.attachedWindow?.displayName ?? "System Audio"
+        let srcLang = languageLabel
+        let tgtLang = targetLabel
+        Task {
+            let sid = await task.value
+            await store.updateSessionContext(
+                sessionID: sid,
+                appBundleID: bundleID,
+                appName: appName,
+                sourceLang: srcLang,
+                targetLang: tgtLang
+            )
+        }
+    }
+
+    private func endTranscriptSession() {
+        guard let task = sessionStartTask else { return }
+        sessionStartTask = nil
+        let store = captionStore
+        Task {
+            let sid = await task.value
+            await store.endSession(sessionID: sid)
+        }
+    }
+
+    private func saveCurrentPhrase() {
+        guard let task = sessionStartTask else {
+            overlay.showToast("Start captions to save")
+            return
+        }
+        let store = captionStore
+        Task { @MainActor [weak self] in
+            let sid = await task.value
+            let result = await store.saveLatestUtterance(sessionID: sid)
+            guard let self else { return }
+            switch result {
+            case .saved:
+                self.overlay.showToast("★ Saved phrase")
+                self.libraryWindow?.reloadIfVisible()
+            case .alreadySaved:
+                self.overlay.showToast("Already saved")
+            case .nothingToSave:
+                self.overlay.showToast("No finalized caption yet")
+            }
+        }
+    }
+
+    private func openLibrary(tab: LibraryViewModel.Tab? = nil) {
+        if libraryWindow == nil {
+            libraryWindow = LibraryWindow(store: captionStore)
+        }
+        libraryWindow?.show(tab: tab)
     }
 
     // MARK: - Window attachment
@@ -259,6 +357,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         settingsWindow?.updateSavedAppsCount(attachmentStore.count)
+        updateActiveSessionContext()
         refreshMenu()
     }
 
@@ -294,9 +393,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// the final chunk then replaces it with a settled translation.
     private func onSpeech(_ msg: CaptionMessage) {
         overlay.handle(msg)
-        if logCaptions, msg.type == "final" { print("SRC \(msg.seq): \(msg.text ?? "")") }
-        guard bilingual, let translator else { return }
         let isFinal = msg.type == "final"
+        if isFinal, let text = msg.text, !text.isEmpty {
+            if logCaptions { print("SRC \(msg.seq): \(text)") }
+            if let task = sessionStartTask {
+                let store = captionStore
+                let langHint = languageLabel
+                let seq = msg.seq
+                Task { @MainActor [weak self] in
+                    let sid = await task.value
+                    _ = await store.recordFinalUtterance(
+                        sessionID: sid, seq: seq, sourceText: text, sourceLangHint: langHint
+                    )
+                    self?.libraryWindow?.reloadIfVisible()
+                }
+            }
+        }
+        guard bilingual, let translator else { return }
         guard let text = isFinal ? msg.text : msg.pending, !text.isEmpty else { return }
         let target = targetModelName()
         Task { await translator.submit(seq: msg.seq, text: text, isFinal: isFinal, target: target) }
@@ -322,8 +435,23 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cacheDirectory: modelsDirectory.appendingPathComponent("hub", isDirectory: true)
         ) { [weak self] msg in
             Task { @MainActor [weak self] in
-                self?.overlay.handleTranslation(msg)
-                if self?.logCaptions == true, msg.isFinal { print("TGT \(msg.seq): \(msg.text)") }
+                guard let self else { return }
+                self.overlay.handleTranslation(msg)
+                if msg.isFinal {
+                    if self.logCaptions { print("TGT \(msg.seq): \(msg.text)") }
+                    if let task = self.sessionStartTask {
+                        let store = self.captionStore
+                        let seq = msg.seq
+                        let text = msg.text
+                        Task { @MainActor [weak self] in
+                            let sid = await task.value
+                            await store.recordFinalTranslation(
+                                sessionID: sid, seq: seq, translationText: text
+                            )
+                            self?.libraryWindow?.reloadIfVisible()
+                        }
+                    }
+                }
             }
         }
         self.translator = translator
@@ -362,11 +490,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             overlay.setStatus("Starting engine…")
             overlay.show()
             windowAttachment.start()
+            beginTranscriptSession()
             capture = makeCapture()
             capture?.start()
             startAudioWatchdog()
         } else {
             captioning = false
+            endTranscriptSession()
             windowAttachment.stop()
             autoLockTimer?.invalidate(); autoLockTimer = nil
             capture?.stop()
@@ -586,6 +716,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                   action: #selector(menuOpenAppSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
+        let library = NSMenuItem(title: "Phrases & History…",
+                                 action: #selector(menuOpenLibrary), keyEquivalent: "h")
+        library.keyEquivalentModifierMask = [.command, .shift]
+        library.target = self
+        appMenu.addItem(library)
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle: "Hide LiveCaption",
                         action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
@@ -624,6 +759,21 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggle.target = self
         statusMenu.addItem(toggle)
 
+        let savePhraseItem = NSMenuItem(
+            title: "Save Current Phrase",
+            action: #selector(menuSaveCurrentPhrase), keyEquivalent: "s")
+        savePhraseItem.keyEquivalentModifierMask = [.command, .shift]
+        savePhraseItem.isEnabled = captioning
+        savePhraseItem.target = self
+        statusMenu.addItem(savePhraseItem)
+
+        let libraryItem = NSMenuItem(
+            title: "Phrases & History…",
+            action: #selector(menuOpenLibrary), keyEquivalent: "h")
+        libraryItem.keyEquivalentModifierMask = [.command, .shift]
+        libraryItem.target = self
+        statusMenu.addItem(libraryItem)
+
         statusMenu.addItem(.separator())
 
         // Window attachment section
@@ -655,9 +805,13 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             action: nil, keyEquivalent: "")
         let attachSubmenu = NSMenu()
         if includeLiveWindows {
+            windowAttachment.audioDetector.refresh(force: true)
             let windows = windowAttachment.listAttachableWindows()
-            // Put known video players (UHF, IINA, VLC, etc.) at the top for quick access.
+            // Put actively-playing apps first, then known video players (UHF, IINA, VLC, etc.).
             attachableMenuWindows = windows.sorted { lhs, rhs in
+                let lPlaying = windowAttachment.audioDetector.isCurrentlyPlaying(lhs)
+                let rPlaying = windowAttachment.audioDetector.isCurrentlyPlaying(rhs)
+                if lPlaying != rPlaying { return lPlaying }
                 let lKnown = lhs.bundleIdentifier.map { AttachmentStore.knownVideoPlayerBundleIDs.contains($0) } ?? false
                 let rKnown = rhs.bundleIdentifier.map { AttachmentStore.knownVideoPlayerBundleIDs.contains($0) } ?? false
                 if lKnown != rKnown { return lKnown }
@@ -670,7 +824,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             attachSubmenu.addItem(empty)
         } else {
             for (index, win) in attachableMenuWindows.prefix(15).enumerated() {
-                let item = NSMenuItem(title: win.menuLabel,
+                let isPlaying = windowAttachment.audioDetector.isCurrentlyPlaying(win)
+                let label = isPlaying ? "🔊 \(win.menuLabel)" : win.menuLabel
+                let item = NSMenuItem(title: label,
                                       action: #selector(menuAttachToWindow(_:)), keyEquivalent: "")
                 item.tag = index
                 item.target = self
@@ -718,6 +874,8 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func menuToggleCaptioning() { toggleCaptioning() }
     @objc private func menuToggleLock() { toggleLock() }
+    @objc private func menuSaveCurrentPhrase() { saveCurrentPhrase() }
+    @objc private func menuOpenLibrary() { openLibrary() }
     @objc private func menuOpenSettings() { openScreenRecordingSettings() }
     @objc private func menuOpenAppSettings() { openSettings() }
 

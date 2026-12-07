@@ -189,4 +189,82 @@ final class WindowAttachmentTests: XCTestCase {
         manager.attach(to: target)
         XCTAssertEqual(events, ["attached", "frame"])
     }
+
+    func testActiveAudioMatchesHelperProcessesAndWebKitAndRejectsFinder() {
+        let vivaldiWin = TrackedWindowInfo(
+            windowID: 1, ownerPID: 100, bundleIdentifier: "com.vivaldi.Vivaldi",
+            ownerName: "Vivaldi", title: "YouTube", frame: NSRect(x: 0, y: 0, width: 1200, height: 800), isFullscreen: false
+        )
+        let safariWin = TrackedWindowInfo(
+            windowID: 2, ownerPID: 200, bundleIdentifier: "com.apple.Safari",
+            ownerName: "Safari", title: "Video", frame: NSRect(x: 0, y: 0, width: 1200, height: 800), isFullscreen: false
+        )
+        let finderWin = TrackedWindowInfo(
+            windowID: 3, ownerPID: 300, bundleIdentifier: "com.apple.finder",
+            ownerName: "Finder", title: "Documents", frame: NSRect(x: 0, y: 0, width: 900, height: 600), isFullscreen: false
+        )
+
+        let vivaldiHelper = AudioProcessSnapshot(pid: 101, bundleID: "com.vivaldi.Vivaldi.helper", isRunningOutput: true)
+        let webkitGPU = AudioProcessSnapshot(pid: 205, bundleID: "com.apple.WebKit.GPU", isRunningOutput: true)
+
+        XCTAssertTrue(ActiveAudioDetector.matches(window: vivaldiWin, audioProcess: vivaldiHelper))
+        XCTAssertTrue(ActiveAudioDetector.matches(window: safariWin, audioProcess: webkitGPU))
+        XCTAssertFalse(ActiveAudioDetector.matches(window: finderWin, audioProcess: vivaldiHelper))
+        XCTAssertFalse(ActiveAudioDetector.matches(window: finderWin, audioProcess: webkitGPU))
+    }
+
+    func testRecentAudioGraceWindowAllowsBriefPauseThenExpires() {
+        let uhfWin = TrackedWindowInfo(
+            windowID: 10, ownerPID: 500, bundleIdentifier: "com.nakiostudio.uhf.ios",
+            ownerName: "UHF", title: "UHF", frame: NSRect(x: 0, y: 0, width: 1200, height: 700), isFullscreen: false
+        )
+        var playing = true
+        let detector = ActiveAudioDetector {
+            playing
+                ? [AudioProcessSnapshot(pid: 500, bundleID: "com.nakiostudio.uhf.ios", isRunningOutput: true)]
+                : []
+        }
+
+        detector.refresh(force: true, now: 100.0)
+        XCTAssertTrue(detector.isCurrentlyPlaying(uhfWin))
+        XCTAssertTrue(detector.isEligibleForSnap(uhfWin, now: 100.0))
+
+        // Pause playback: 4s later still within 10s grace window for snapping, but not actively playing.
+        playing = false
+        detector.refresh(force: true, now: 104.0)
+        XCTAssertFalse(detector.isCurrentlyPlaying(uhfWin))
+        XCTAssertTrue(detector.isEligibleForSnap(uhfWin, now: 104.0))
+
+        // After 10s grace window expires, no longer eligible for snap.
+        detector.refresh(force: true, now: 112.0)
+        XCTAssertFalse(detector.isEligibleForSnap(uhfWin, now: 112.0))
+    }
+
+    func testAutoAttachSkipsSilentSavedFinderAndConnectsToPlayingUHF() {
+        let suiteName = "LiveCaptionTests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let store = AttachmentStore(defaults: defaults)
+        store.save(.defaultBottomCenter(autoAttach: true), forAppKey: "com.apple.finder")
+        store.save(.defaultBottomCenter(autoAttach: true), forAppKey: "com.nakiostudio.uhf.ios")
+
+        let detector = ActiveAudioDetector {
+            [AudioProcessSnapshot(pid: 500, bundleID: "com.nakiostudio.uhf.ios", isRunningOutput: true)]
+        }
+        let manager = WindowAttachmentManager(store: store, audioDetector: detector)
+
+        let finderWin = TrackedWindowInfo(
+            windowID: 1, ownerPID: 300, bundleIdentifier: "com.apple.finder",
+            ownerName: "Finder", title: "Downloads", frame: NSRect(x: 0, y: 0, width: 400, height: 300), isFullscreen: false
+        )
+        let uhfWin = TrackedWindowInfo(
+            windowID: 2, ownerPID: 500, bundleIdentifier: "com.nakiostudio.uhf.ios",
+            ownerName: "UHF", title: "UHF", frame: NSRect(x: 500, y: 100, width: 1200, height: 700), isFullscreen: false
+        )
+
+        manager.tryAutoAttach(in: [finderWin, uhfWin])
+        XCTAssertEqual(manager.attachedWindow?.windowID, uhfWin.windowID)
+        XCTAssertEqual(manager.attachedWindow?.bundleIdentifier, "com.nakiostudio.uhf.ios")
+    }
 }

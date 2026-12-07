@@ -25,6 +25,7 @@ final class WindowAttachmentManager {
     ]
 
     let store: AttachmentStore
+    let audioDetector: ActiveAudioDetector
 
     private let myPID = ProcessInfo.processInfo.processIdentifier
     private var appCache: [pid_t: (bundleID: String?, name: String?)] = [:]
@@ -68,8 +69,12 @@ final class WindowAttachmentManager {
     private var manuallyDetachedPIDs: Set<pid_t> = []
     private var workspaceObservers: [NSObjectProtocol] = []
 
-    init(store: AttachmentStore = AttachmentStore()) {
+    init(
+        store: AttachmentStore = AttachmentStore(),
+        audioDetector: ActiveAudioDetector = ActiveAudioDetector()
+    ) {
         self.store = store
+        self.audioDetector = audioDetector
         observeWorkspace()
     }
 
@@ -326,14 +331,19 @@ final class WindowAttachmentManager {
         emitFrame(resolved, visible: visible)
     }
 
-    private func tryAutoAttach(in windows: [TrackedWindowInfo]) {
+    /// Evaluates auto-attach candidates from `windows` (front-to-back z-order).
+    /// Only auto-attaches to remembered apps that are actively outputting audio right now,
+    /// so silent or non-media apps (like Finder) never grab captions automatically.
+    func tryAutoAttach(in windows: [TrackedWindowInfo]) {
         guard store.count > 0 else { return }
+        audioDetector.refresh()
 
         for (idx, win) in windows.enumerated() {
             guard !manuallyDetachedPIDs.contains(win.ownerPID) else { continue }
             guard let placement = store.placement(forAppKey: win.appKey),
                   placement.autoAttach
             else { continue }
+            guard audioDetector.isCurrentlyPlaying(win) else { continue }
 
             let resolved = WindowGeometry.resolveCaptionFrame(
                 placement: placement,

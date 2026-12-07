@@ -116,7 +116,16 @@ final class MagneticSnapManager {
         let proposedFrame = NSRect(origin: proposedOrigin, size: panelSize)
         let center = NSPoint(x: proposedFrame.midX, y: proposedFrame.midY)
 
-        var candidate = cachedWindows.first { $0.frame.contains(center) }
+        // Hit-test the topmost visible window first (so we never snap through an occluding
+        // window to something behind it), then only allow snapping if that app is actively
+        // or recently outputting audio — or is the window we are already attached to.
+        var candidate: TrackedWindowInfo?
+        if let topmost = cachedWindows.first(where: { $0.frame.contains(center) }) {
+            let isCurrentAttached = dragStartedAttached?.windowID == topmost.windowID
+            if isCurrentAttached || attachmentManager.audioDetector.isEligibleForSnap(topmost) {
+                candidate = topmost
+            }
+        }
 
         // Keep attachment hysteresis while nudging near the edges of the currently attached window.
         if candidate == nil,
@@ -196,6 +205,7 @@ final class MagneticSnapManager {
         let now = ProcessInfo.processInfo.systemUptime
         guard force || (now - lastScanTime) > 0.12 else { return }
         lastScanTime = now
+        attachmentManager.audioDetector.refresh(force: force, now: now)
         cachedWindows = attachmentManager.listAttachableWindows()
     }
 }

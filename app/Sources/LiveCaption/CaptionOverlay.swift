@@ -89,6 +89,9 @@ final class CaptionOverlay: NSObject, NSWindowDelegate {
     private let container: OverlayContainer
     private let sourcePill = CaptionOverlay.makePill()
     private let translationPill = CaptionOverlay.makePill()
+    private let toastPill = CaptionOverlay.makePill()
+    private let toastLabel = NSTextField(labelWithString: "")
+    private var toastTimer: Timer?
 
     private let source: RollingTextStream
     private let translation: RollingTextStream
@@ -178,6 +181,15 @@ final class CaptionOverlay: NSObject, NSWindowDelegate {
         container.addSubview(translationPill)
         translationPill.isHidden = !bilingual
 
+        toastPill.layer?.cornerRadius = 11
+        toastPill.layer?.backgroundColor = NSColor(calibratedRed: 0.12, green: 0.52, blue: 0.28, alpha: 0.90).cgColor
+        toastLabel.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        toastLabel.textColor = .white
+        toastLabel.alignment = .center
+        toastPill.addSubview(toastLabel)
+        toastPill.isHidden = true
+        container.addSubview(toastPill)
+
         panel.contentView = container
         panel.delegate = self
 
@@ -216,8 +228,31 @@ final class CaptionOverlay: NSObject, NSWindowDelegate {
 
     deinit {
         expiryTimer?.invalidate()
+        toastTimer?.invalidate()
         if let spaceObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(spaceObserver)
+        }
+    }
+
+    /// Shows a brief, unobtrusive confirmation pill (e.g. "★ Saved") above the captions.
+    func showToast(_ text: String) {
+        toastTimer?.invalidate()
+        toastLabel.stringValue = text
+        toastLabel.sizeToFit()
+        let w = toastLabel.frame.width + 20
+        let h = toastLabel.frame.height + 8
+        toastLabel.frame = NSRect(x: 10, y: 4, width: toastLabel.frame.width, height: toastLabel.frame.height)
+        let bounds = container.bounds
+        toastPill.frame = NSRect(
+            x: round(bounds.midX - w / 2),
+            y: max(4, bounds.maxY - h - 4),
+            width: w,
+            height: h
+        )
+        toastPill.alphaValue = 1
+        toastPill.isHidden = false
+        toastTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: false) { [weak self] _ in
+            self?.toastPill.isHidden = true
         }
     }
 
