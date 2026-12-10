@@ -1,6 +1,6 @@
 {
-  "updatedAt": "2026-12-07T00:16:10.000Z",
+  "updatedAt": "2026-12-10T17:54:09.000Z",
   "command": "update",
-  "gitHead": "6ea757d12a94c5a206d503c11f9c91b447804588",
-  "model": "antigravity"
+  "gitHead": "fa32665dd457b0d5d1682dd873e786b239e5384b",
+  "model": "claude-code"
 }

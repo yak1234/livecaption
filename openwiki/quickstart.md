@@ -18,7 +18,8 @@
 | `app/Sources/LiveCaption/` | **Active (shipping)** | Standalone Swift macOS 15 app (15 source files, `AppController` in `main.swift`) |
 | `app/Tests/LiveCaptionTests/` | **Active** | Swift `XCTest` unit tests (`StreamChunkerTests`, `RollingTextStreamTests`, `WindowAttachmentTests`, `CaptionStoreTests`) |
 | `app/Vendor/SpeechSwift/` | **Active (vendored)** | Trimmed fork of `soniqo/speech-swift` exposing only `NemotronStreamingASR` (vendored to avoid an upstream `mlx-swift-lm` version pin conflict) |
-| `scripts/build-app.sh` | **Active** | Release build, bundle assembly (`LiveCaption.app`), and Developer ID / ad-hoc codesigning |
+| `scripts/build-app.sh` | **Active** | Release build, bundle assembly (`LiveCaption.app`), and Developer ID (Hardened Runtime + `app/LiveCaption.entitlements`) / ad-hoc codesigning |
+| `scripts/build-dmg.sh` | **Active** | Packages `LiveCaption.app` into a signed (and optionally notarized/stapled) `LiveCaption-<version>.dmg` |
 | `scripts/enrich_stanza.py` | **Active (optional batch)** | CPU-only Stanza batch NLP enrichment (`tokenize,mwt,pos,lemma`) over `captions.sqlite` saved phrases |
 | `main.py`, `sidecar.py`, `translate_sidecar.py`, `aligner.py`, `segmenter.py`, `experiments/mlx/`, `scripts/download-models.sh` | **Legacy** | Superseded Python TCP sidecar pipeline (ports 8766/8767); not spawned or required by the current Swift app |
 | `design_handoff/` | **Prototype only** | High-fidelity React/HTML mocks for an earlier "Polyglot" language-learning player concept; not part of the shipping app |

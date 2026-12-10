@@ -27,6 +27,8 @@ What `scripts/build-app.sh` does:
 2. Runs `swift build -c release` inside `app/`.
 3. Assembles `LiveCaption.app` at the repository root with `Contents/MacOS/LiveCaption`, `app/Info.plist`, and all SwiftPM resource bundles (`*.bundle`, including compiled MLX Metal libraries).
 4. Signs every embedded `.bundle` and the top-level `LiveCaption.app` with the first `Developer ID Application` identity in the keychain (falling back to ad-hoc `-` signing), pinned to identifier `com.yakub.livecaption`, and verifies with `codesign --verify --strict`.
+   - `Developer ID Application` builds use `--timestamp --options runtime` (Hardened Runtime + secure timestamp, required for notarization); ad-hoc `-` builds use `--timestamp=none`.
+   - `LiveCaption.app` is signed with `--entitlements app/LiveCaption.entitlements`, which grants `com.apple.security.device.audio-input` (required because Hardened Runtime blocks audio input without it).
 
 To install the built app into the macOS Applications folder / App Drawer while preserving signatures:
 
@@ -36,6 +38,18 @@ codesign --verify --strict /Applications/LiveCaption.app
 ```
 
 > Keeping a consistent signing identity and bundle identifier (`com.yakub.livecaption`) allows macOS Screen Recording permissions to persist across rebuilds and installs.
+
+### Distributable / Notarized DMG (`scripts/build-dmg.sh`)
+
+```bash
+./scripts/build-dmg.sh
+```
+
+What `scripts/build-dmg.sh` does:
+1. Runs `scripts/build-app.sh` to build and sign `LiveCaption.app`.
+2. Reads `CFBundleShortVersionString` from `LiveCaption.app/Contents/Info.plist` and builds a compressed `UDZO` disk image at `LiveCaption-<version>.dmg` in the repository root (`*.dmg` is gitignored) containing `LiveCaption.app` and an `/Applications` symlink.
+3. If a `Developer ID Application` identity is present in the keychain, signs and strictly verifies the DMG.
+4. If a `notarytool` keychain profile exists (default `NOTARY_PROFILE=notary`, created once via `xcrun notarytool store-credentials notary`), submits the DMG for notarization (`--wait`), staples the ticket with `xcrun stapler staple`, and verifies Gatekeeper assessment via `spctl -a -t open --context context:primary-signature -vv`. Without the profile (or without a Developer ID identity), it skips notarization (or leaves the DMG unsigned) and still outputs the DMG.
 
 ### Metal Toolchain and SwiftPM Quirk
 
