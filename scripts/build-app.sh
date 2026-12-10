@@ -26,9 +26,16 @@ cp -R "$BIN_DIR"/*.bundle "$APP/Contents/Resources/"
 
 IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
 IDENTITY="${IDENTITY:--}"
+# Developer ID builds get hardened runtime + a secure timestamp so they can be notarized.
+if [ "$IDENTITY" = "-" ]; then
+    SIGN_OPTS=(--timestamp=none)
+else
+    SIGN_OPTS=(--timestamp --options runtime)
+fi
 for bundle in "$APP"/Contents/Resources/*.bundle; do
-    codesign --force --sign "$IDENTITY" --timestamp=none "$bundle"
+    codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" "$bundle"
 done
-codesign --force --sign "$IDENTITY" --identifier com.yakub.livecaption --timestamp=none "$APP"
+codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" --identifier com.yakub.livecaption \
+    --entitlements "$ROOT/app/LiveCaption.entitlements" "$APP"
 codesign --verify --strict "$APP"
 echo "Built $APP (signed with: $IDENTITY)"
