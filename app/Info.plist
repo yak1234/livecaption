@@ -13,13 +13,19 @@
     <key>CFBundleIconFile</key>
     <string>LiveCaption</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1</string>
+    <string>0.2</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
+    <key>SUFeedURL</key>
+    <string>https://github.com/yak1234/livecaption/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>TvI4fGKgxoF9CZhkR56OANHRP3sh4Auo2NkhZGumFqE=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>LiveCaption transcribes system audio to show live captions.</string>
 </dict>

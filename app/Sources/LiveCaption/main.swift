@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import CoreGraphics
 import os
 import ServiceManagement
+import Sparkle
 
 // Source languages: (menu label, Nemotron prompt key; nil means auto-detect).
 let languages: [(label: String, nemotron: String?)] = [
@@ -50,6 +51,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var capture: AudioCapture?
     private var statusItem: NSStatusItem!
     private let statusMenu = NSMenu()
+    /// Sparkle auto-updater; reads SUFeedURL / SUPublicEDKey from Info.plist.
+    private let updaterController = SPUStandardUpdaterController(
+        startingUpdater: true, updaterDelegate: nil, userDriverDelegate: nil)
     private var modelsDirectory: URL!
     private var sessionStartTask: Task<Int64, Never>?
     private var libraryWindow: LibraryWindow?
@@ -716,6 +720,11 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                   action: #selector(menuOpenAppSettings), keyEquivalent: ",")
         settings.target = self
         appMenu.addItem(settings)
+        let updates = NSMenuItem(title: "Check for Updates…",
+                                 action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
+                                 keyEquivalent: "")
+        updates.target = updaterController
+        appMenu.addItem(updates)
         let library = NSMenuItem(title: "Phrases & History…",
                                  action: #selector(menuOpenLibrary), keyEquivalent: "h")
         library.keyEquivalentModifierMask = [.command, .shift]
@@ -865,6 +874,12 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         login.state = (SMAppService.mainApp.status == .enabled) ? .on : .off
         login.target = self
         statusMenu.addItem(login)
+
+        let updates = NSMenuItem(title: "Check for Updates…",
+                                 action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
+                                 keyEquivalent: "")
+        updates.target = updaterController
+        statusMenu.addItem(updates)
 
         statusMenu.addItem(.separator())
         let quit = NSMenuItem(title: "Quit LiveCaption",

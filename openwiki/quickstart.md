@@ -20,6 +20,7 @@
 | `app/Vendor/SpeechSwift/` | **Active (vendored)** | Trimmed fork of `soniqo/speech-swift` exposing only `NemotronStreamingASR` (vendored to avoid an upstream `mlx-swift-lm` version pin conflict) |
 | `scripts/build-app.sh` | **Active** | Release build, bundle assembly (`LiveCaption.app`), and Developer ID (Hardened Runtime + `app/LiveCaption.entitlements`) / ad-hoc codesigning |
 | `scripts/build-dmg.sh` | **Active** | Packages `LiveCaption.app` into a signed (and optionally notarized/stapled) `LiveCaption-<version>.dmg` |
+| `scripts/release.sh` | **Active** | Publishes a GitHub release with the notarized DMG and an EdDSA-signed Sparkle `appcast.xml` (auto-updates) |
 | `scripts/enrich_stanza.py` | **Active (optional batch)** | CPU-only Stanza batch NLP enrichment (`tokenize,mwt,pos,lemma`) over `captions.sqlite` saved phrases |
 | `main.py`, `sidecar.py`, `translate_sidecar.py`, `aligner.py`, `segmenter.py`, `experiments/mlx/`, `scripts/download-models.sh` | **Legacy** | Superseded Python TCP sidecar pipeline (ports 8766/8767); not spawned or required by the current Swift app |
 | `design_handoff/` | **Prototype only** | High-fidelity React/HTML mocks for an earlier "Polyglot" language-learning player concept; not part of the shipping app |

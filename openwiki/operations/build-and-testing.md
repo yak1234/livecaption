@@ -28,6 +28,7 @@ What `scripts/build-app.sh` does:
 3. Assembles `LiveCaption.app` at the repository root with `Contents/MacOS/LiveCaption`, `app/Info.plist`, and all SwiftPM resource bundles (`*.bundle`, including compiled MLX Metal libraries).
 4. Signs every embedded `.bundle` and the top-level `LiveCaption.app` with the first `Developer ID Application` identity in the keychain (falling back to ad-hoc `-` signing), pinned to identifier `com.yakub.livecaption`, and verifies with `codesign --verify --strict`.
    - `Developer ID Application` builds use `--timestamp --options runtime` (Hardened Runtime + secure timestamp, required for notarization); ad-hoc `-` builds use `--timestamp=none`.
+   - Embeds `Sparkle.framework` (auto-updates) in `Contents/Frameworks` via `ditto`, found through the `@executable_path/../Frameworks` rpath set in `app/Package.swift`, and signs its `Installer.xpc`, `Downloader.xpc` (`--preserve-metadata=entitlements`), `Autoupdate`, `Updater.app`, then the framework, inside-out.
    - `LiveCaption.app` is signed with `--entitlements app/LiveCaption.entitlements`, which grants `com.apple.security.device.audio-input` (required because Hardened Runtime blocks audio input without it).
 
 To install the built app into the macOS Applications folder / App Drawer while preserving signatures:
@@ -50,6 +51,14 @@ What `scripts/build-dmg.sh` does:
 2. Reads `CFBundleShortVersionString` from `LiveCaption.app/Contents/Info.plist` and builds a compressed `UDZO` disk image at `LiveCaption-<version>.dmg` in the repository root (`*.dmg` is gitignored) containing `LiveCaption.app` and an `/Applications` symlink.
 3. If a `Developer ID Application` identity is present in the keychain, signs and strictly verifies the DMG.
 4. If a `notarytool` keychain profile exists (default `NOTARY_PROFILE=notary`, created once via `xcrun notarytool store-credentials notary`), submits the DMG for notarization (`--wait`), staples the ticket with `xcrun stapler staple`, and verifies Gatekeeper assessment via `spctl -a -t open --context context:primary-signature -vv`. Without the profile (or without a Developer ID identity), it skips notarization (or leaves the DMG unsigned) and still outputs the DMG.
+
+### Releases & Sparkle Auto-Updates (`scripts/release.sh`)
+
+The app uses [Sparkle](https://sparkle-project.org) (`SPUStandardUpdaterController` in `AppController`, "Check for Updates…" in the app and status menus). `app/Info.plist` sets `SUFeedURL` to `https://github.com/yak1234/livecaption/releases/latest/download/appcast.xml`, `SUPublicEDKey`, and `SUEnableAutomaticChecks`. The matching EdDSA private key lives only in the release machine's login keychain (created with Sparkle's `generate_keys`); losing it means shipped apps can no longer accept updates.
+
+To ship a version:
+1. Bump `CFBundleShortVersionString` and `CFBundleVersion` in `app/Info.plist` (Sparkle compares `CFBundleVersion`), commit, and push.
+2. Run `./scripts/release.sh "Release notes"`. It refuses a dirty tree or an existing tag, runs `build-dmg.sh`, checks the DMG is stapled, runs `generate_appcast` (from `app/.build/artifacts/sparkle/Sparkle/bin`) with a `releases/download/v<version>/` URL prefix, fails if the appcast lacks `sparkle:edSignature`, and creates GitHub release `v<version>` with the DMG and `appcast.xml`. Because the feed URL uses `releases/latest`, the newest non-prerelease release is what installed apps see.
 
 ### Metal Toolchain and SwiftPM Quirk
 

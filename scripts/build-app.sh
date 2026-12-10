@@ -19,10 +19,12 @@ swift build -c release
 BIN_DIR="$(swift build -c release --show-bin-path)"
 
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/Frameworks"
 cp "$BIN_DIR/LiveCaption" "$APP/Contents/MacOS/LiveCaption"
 cp "$ROOT/app/Info.plist" "$APP/Contents/Info.plist"
 cp -R "$BIN_DIR"/*.bundle "$APP/Contents/Resources/"
+# Sparkle (auto-updates); ditto keeps the framework's versioned symlinks intact.
+ditto "$BIN_DIR/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
 
 IDENTITY="$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application/ {print $2; exit}')"
 IDENTITY="${IDENTITY:--}"
@@ -35,6 +37,14 @@ fi
 for bundle in "$APP"/Contents/Resources/*.bundle; do
     codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" "$bundle"
 done
+# Sign Sparkle inside-out, as its docs prescribe for Developer ID distribution.
+SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
+codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" "$SPARKLE/Versions/B/XPCServices/Installer.xpc"
+codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" --preserve-metadata=entitlements \
+    "$SPARKLE/Versions/B/XPCServices/Downloader.xpc"
+codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" "$SPARKLE/Versions/B/Autoupdate"
+codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" "$SPARKLE/Versions/B/Updater.app"
+codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" "$SPARKLE"
 codesign --force --sign "$IDENTITY" "${SIGN_OPTS[@]}" --identifier com.yakub.livecaption \
     --entitlements "$ROOT/app/LiveCaption.entitlements" "$APP"
 codesign --verify --strict "$APP"
